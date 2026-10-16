@@ -203,6 +203,7 @@ type messageFixture struct {
 	ChatJID            string
 	ChatLabel          string
 	MsgID              string
+	SenderJID          string
 	SenderName         string
 	TS                 int64
 	Text               string
@@ -246,11 +247,11 @@ func insertMessage(t *testing.T, db *sql.DB, msg messageFixture) {
 	t.Helper()
 	fromMe := 0
 	_, err := db.Exec(`insert into whatsapp_messages(
-		id, source_pk, chat_jid, chat_label, msg_id, sender_name, ts, from_me, text, raw_type,
+		id, source_pk, chat_jid, chat_label, msg_id, sender_jid, sender_name, ts, from_me, text, raw_type,
 		message_type, media_title, media_path, media_size, text_hash, ingested_at,
 		media_extracted_text, media_extracted_by, media_hydrated_at
-	) values(?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		msg.ID, msg.SourcePK, msg.ChatJID, msg.ChatLabel, msg.MsgID, nullEmpty(msg.SenderName),
+	) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.ID, msg.SourcePK, msg.ChatJID, msg.ChatLabel, msg.MsgID, nullEmpty(msg.SenderJID), nullEmpty(msg.SenderName),
 		msg.TS, fromMe, nullEmpty(msg.Text), nullEmpty(msg.MessageType), nullEmpty(msg.MediaTitle),
 		nullEmpty(msg.MediaPath), nullZero(msg.MediaSize), msg.ID+"-hash", 1777620000,
 		nullEmpty(msg.MediaExtractedText), nullEmpty(msg.MediaExtractedBy), nullZero(msg.MediaHydratedAt),

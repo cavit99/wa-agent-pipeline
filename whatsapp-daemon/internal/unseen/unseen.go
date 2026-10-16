@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3"
+	"go.mau.fi/whatsmeow/types"
 )
 
 const (
@@ -51,6 +52,7 @@ type messageRow struct {
 	ID                   string
 	ChatJID              string
 	ChatLabel            string
+	SenderJID            sql.NullString
 	SenderName           sql.NullString
 	TS                   int64
 	MessageType          sql.NullString
@@ -74,6 +76,23 @@ func DefaultStatePath(root, tenant string) string {
 }
 
 func TenantGroupJIDs(configPath, tenant string) ([]string, error) {
+	groups, err := tenantGroups(configPath, tenant)
+	if err != nil {
+		return nil, err
+	}
+	jids := make([]string, 0, len(groups))
+	for _, group := range groups {
+		jids = append(jids, group.jid)
+	}
+	return jids, nil
+}
+
+type tenantGroup struct {
+	jid             string
+	excludedSenders map[string]bool
+}
+
+func tenantGroups(configPath, tenant string) ([]tenantGroup, error) {
 	b, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, err
@@ -85,7 +104,7 @@ func TenantGroupJIDs(configPath, tenant string) ([]string, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
-	var jids []string
+	var groups []tenantGroup
 	for _, group := range cfg.Groups {
 		tenants, err := groupTenants(group)
 		if err != nil {
@@ -97,12 +116,35 @@ func TenantGroupJIDs(configPath, tenant string) ([]string, error) {
 		}
 		for _, groupTenant := range tenants {
 			if groupTenant == tenant {
-				jids = append(jids, jid)
+				policy := tenantGroup{jid: jid, excludedSenders: map[string]bool{}}
+				if raw, ok := group["excluded_senders"]; ok {
+					var senders []string
+					if err := json.Unmarshal(raw, &senders); err != nil || strings.TrimSpace(string(raw)) == "null" {
+						return nil, fmt.Errorf("group %s: excluded_senders must be a list of sender JIDs", jid)
+					}
+					for _, sender := range senders {
+						normalized, err := senderIdentity(sender)
+						if err != nil {
+							return nil, fmt.Errorf("group %s: invalid excluded sender: %w", jid, err)
+						}
+						policy.excludedSenders[normalized] = true
+					}
+				}
+				groups = append(groups, policy)
 				break
 			}
 		}
 	}
-	return jids, nil
+	return groups, nil
+}
+
+// Match authenticated PN/LID identities, never display names or message text.
+func senderIdentity(raw string) (string, error) {
+	jid, err := types.ParseJID(strings.TrimSpace(raw))
+	if err != nil || jid.User == "" || (jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer) {
+		return "", fmt.Errorf("expected a WhatsApp user or LID JID")
+	}
+	return jid.ToNonAD().String(), nil
 }
 
 func Run(ctx context.Context, opts Options) error {
@@ -143,9 +185,15 @@ func runWithDB(ctx context.Context, db *sql.DB, opts Options) error {
 		nowFn = time.Now
 	}
 	now := nowFn().Unix()
-	allowedJIDs, err := TenantGroupJIDs(opts.ConfigPath, opts.Tenant)
+	groups, err := tenantGroups(opts.ConfigPath, opts.Tenant)
 	if err != nil {
 		return err
+	}
+	allowedJIDs := make([]string, 0, len(groups))
+	exclusions := make(map[string]map[string]bool, len(groups))
+	for _, group := range groups {
+		allowedJIDs = append(allowedJIDs, group.jid)
+		exclusions[group.jid] = group.excludedSenders
 	}
 	cutoff, err := cutoffFor(now, opts.StatePath, opts.SinceHours)
 	if err != nil {
@@ -157,6 +205,12 @@ func runWithDB(ctx context.Context, db *sql.DB, opts Options) error {
 	}
 	msgs := make([]messageRow, 0, len(rows))
 	for _, row := range rows {
+		if senders := exclusions[row.ChatJID]; len(senders) > 0 {
+			identity, err := senderIdentity(nullString(row.SenderJID))
+			if err == nil && senders[identity] {
+				continue
+			}
+		}
 		mtype := strings.ToLower(nullString(row.MessageType))
 		if skipTypes[mtype] {
 			continue
@@ -287,7 +341,7 @@ func fetchRows(ctx context.Context, db *sql.DB, allowedJIDs []string, cutoff int
 		}
 	}
 	args = append(args, cutoff)
-	query := `select id, chat_jid, chat_label, sender_name, ts, message_type,
+	query := `select id, chat_jid, chat_label, sender_jid, sender_name, ts, message_type,
                   media_type, media_title, media_path, media_local_path,
                   media_size, media_extracted_text, media_extracted_by,
                   media_hydrated_at, media_hydration_status, media_surfaced_at,
@@ -309,7 +363,7 @@ func fetchRows(ctx context.Context, db *sql.DB, allowedJIDs []string, cutoff int
 	for sqlRows.Next() {
 		var row messageRow
 		if err := sqlRows.Scan(
-			&row.ID, &row.ChatJID, &row.ChatLabel, &row.SenderName, &row.TS, &row.MessageType,
+			&row.ID, &row.ChatJID, &row.ChatLabel, &row.SenderJID, &row.SenderName, &row.TS, &row.MessageType,
 			&row.MediaType, &row.MediaTitle, &row.MediaPath, &row.MediaLocalPath,
 			&row.MediaSize, &row.MediaExtractedText, &row.MediaExtractedBy,
 			&row.MediaHydratedAt, &row.MediaHydrationStatus, &row.MediaSurfacedAt,

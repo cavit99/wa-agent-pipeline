@@ -136,6 +136,20 @@ PY
 
 ## Maintenance
 
+Each chat can optionally set `excluded_senders` to an array of authenticated
+WhatsApp sender JIDs. `unseen` and `cron-check` omit those senders before emitting
+text or media references to an agent. List both the verified phone-number JID
+(`441234567890@s.whatsapp.net`) and LID (`123456789@lid`) when both are known;
+device-qualified forms are matched through the SDK's `ToNonAD` identity. Names,
+message wording and quotations are never used for matching. Invalid configured
+identities fail the read instead of silently removing the guard.
+
+This is a per-chat agent-read filter. Raw archive rows and incoming parent
+messages are preserved. Other chats and tenant ownership are unchanged. The
+short-lived reader loads configuration on each invocation, so activating this
+filter needs no daemon or OpenClaw restart. Keep a backup of the prior binary
+and configuration when deploying a reader update.
+
 - **Re-link** if WhatsApp invalidates the device: rerun `pair`.
 - **Adjust the allowlist** in `$WA_AGENT_PIPELINE_HOME/config/whatsapp_groups.json`,
   then send `SIGHUP` to the daemon or wait for the file watcher.

@@ -96,6 +96,26 @@ func TestServerAcceptsBackfillRequestAndStreamsJSONEvents(t *testing.T) {
 	}
 }
 
+func TestEvidenceCollectorCannotRequestBackfill(t *testing.T) {
+	srv := &Server{
+		Config:  controlConfigFor(t, `{"enabled":true,"groups":[{"jid":"120@g.us","label":"allowed","tenants":["intake"]}]}`),
+		Changes: &Changes{},
+	}
+	serverConn, conn := net.Pipe()
+	defer conn.Close()
+	go srv.handleConn(t.Context(), serverConn)
+	if err := json.NewEncoder(conn).Encode(Request{Op: OpBackfill, ChatJID: "120@g.us", Tenant: "intake"}); err != nil {
+		t.Fatal(err)
+	}
+	var done Event
+	if err := json.NewDecoder(conn).Decode(&done); err != nil {
+		t.Fatal(err)
+	}
+	if done.Verdict != VerdictError || done.Reason != "backfill is disabled for this collector" {
+		t.Fatalf("unexpected backfill response: %#v", done)
+	}
+}
+
 func TestBackfillClientSendsRequestAndParsesVerdict(t *testing.T) {
 	gotReq := make(chan Request, 1)
 	dial := func(context.Context, string, string) (net.Conn, error) {

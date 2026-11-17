@@ -32,11 +32,13 @@ import (
 )
 
 type Options struct {
-	AuthDB  string
-	Config  *config.Manager
-	Handler *listener.Handler
-	Health  *health.Status
-	Log     *health.Logger
+	AuthDB      string
+	Account     string
+	PairOnStart bool
+	Config      *config.Manager
+	Handler     *listener.Handler
+	Health      *health.Status
+	Log         *health.Logger
 
 	ServeReady func(context.Context, ServeState) (io.Closer, error)
 }
@@ -143,8 +145,9 @@ func Serve(ctx context.Context, opts Options) error {
 		return err
 	}
 	defer bundle.Container.Close()
-	if bundle.Client.Store.ID == nil {
-		return fmt.Errorf("WhatsApp is not paired; run whatsapp-daemon pair first")
+	unpaired := bundle.Client.Store.ID == nil
+	if unpaired && !opts.PairOnStart {
+		return fmt.Errorf("WhatsApp is not paired")
 	}
 	if opts.Health != nil {
 		opts.Health.SetConnected(false)
@@ -200,6 +203,9 @@ func Serve(ctx context.Context, opts Options) error {
 				opts.Log.Printf("pair_success_event jid=%s lid=%s platform=%q", evt.ID, evt.LID, evt.Platform)
 			}
 		case *events.HistorySync:
+			if opts.Account != "" {
+				return persistScopedHistory(serveCtx, bundle.Client, opts, evt, fatal)
+			}
 			if opts.Log != nil {
 				opts.Log.Printf("history_sync_received sync_type=%s conversations=%d", historySyncType(evt), historySyncConversationCount(evt))
 			}
@@ -246,7 +252,11 @@ func Serve(ctx context.Context, opts Options) error {
 		<-workerDone
 	}()
 
-	if err := bundle.Client.ConnectContext(ctx); err != nil {
+	if unpaired {
+		if err := pairInPlace(serveCtx, bundle.Client, fatal); err != nil {
+			return err
+		}
+	} else if err := bundle.Client.ConnectContext(serveCtx); err != nil {
 		return err
 	}
 	if err := waitForClientReady(ctx, bundle.Client, connected, 30*time.Second); err != nil {
@@ -312,12 +322,23 @@ func openClient(ctx context.Context, opts Options) (*clientBundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	device, err := container.GetFirstDevice(ctx)
+	devices, err := container.GetAllDevices(ctx)
 	if err != nil {
 		_ = container.Close()
 		return nil, err
 	}
+	if opts.Account != "" && (len(devices) > 1 || len(devices) == 1 && !matchesAccount(devices[0].ID, opts.Account)) {
+		container.Close()
+		return nil, fmt.Errorf("auth store does not belong to the expected WhatsApp account")
+	}
+	device := container.NewDevice()
+	if len(devices) > 0 {
+		device = devices[0]
+	}
 	client := whatsmeow.NewClient(device, whatsmeowLogger{base: opts.Log, module: "whatsmeow"})
+	if opts.Account != "" {
+		client.PrePairCallback = func(jid types.JID, _, _ string) bool { return matchesAccount(&jid, opts.Account) }
+	}
 	return &clientBundle{Client: client, Container: container}, nil
 }
 
@@ -409,6 +430,8 @@ func isOnDemandHistorySync(evt *events.HistorySync) bool {
 }
 
 type historySyncStats struct {
+	WriteFailures        int
+	Interrupted          bool
 	SyncType             string
 	Conversations        int
 	AllowedConversations int
@@ -454,6 +477,7 @@ func handleHistorySync(ctx context.Context, client *whatsmeow.Client, opts Optio
 	}
 	for _, conv := range conversations {
 		if err := ctx.Err(); err != nil {
+			stats.Interrupted = true
 			return stats
 		}
 		if conv == nil {
@@ -474,6 +498,7 @@ func handleHistorySync(ctx context.Context, client *whatsmeow.Client, opts Optio
 		stats.AllowedConversations++
 		for _, histMsg := range conv.GetMessages() {
 			if err := ctx.Err(); err != nil {
+				stats.Interrupted = true
 				return stats
 			}
 			stats.Messages++
@@ -496,6 +521,12 @@ func handleHistorySync(ctx context.Context, client *whatsmeow.Client, opts Optio
 			}
 			outcome := handleMessageFrom(ctx, client, opts, msg, messageSourceHistorySync)
 			stats.Dispatched++
+			if outcome.Err != nil {
+				stats.WriteFailures++
+				if opts.Account != "" {
+					return stats
+				}
+			}
 			if outcome.Result.Inserted {
 				stats.RowsInserted++
 			}
@@ -611,7 +642,21 @@ func handleMessage(ctx context.Context, client *whatsmeow.Client, opts Options, 
 }
 
 func handleMessageFrom(ctx context.Context, client *whatsmeow.Client, opts Options, msg *events.Message, source messageSource) messageHandleOutcome {
+	if opts.Account != "" {
+		if !opts.Config.IsAllowed(msg.Info.Chat.String()) {
+			return messageHandleOutcome{}
+		}
+		if client == nil || !matchesAccount(client.Store.ID, opts.Account) {
+			return messageHandleOutcome{Err: fmt.Errorf("received an event before validating the linked account")}
+		}
+		if msg.Info.Timestamp.IsZero() || msg.Info.ID == "" {
+			return messageHandleOutcome{Err: fmt.Errorf("received a message without its provider identity or timestamp")}
+		}
+	}
 	ev, media := normalizeMessage(msg)
+	if opts.Account != "" {
+		markScopedContent(&ev, &media, msg)
+	}
 	policyEv, group, ok := opts.Handler.ApplyPolicy(ev)
 	if !ok {
 		return messageHandleOutcome{}

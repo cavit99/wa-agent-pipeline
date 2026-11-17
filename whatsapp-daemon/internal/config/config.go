@@ -2,8 +2,10 @@ package config
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,11 +51,12 @@ type Change struct {
 }
 
 type Manager struct {
-	path    string
-	mu      sync.RWMutex
-	groups  map[string]Group
-	modTime time.Time
-	subs    []chan Change
+	scopedHash *[32]byte
+	path       string
+	mu         sync.RWMutex
+	groups     map[string]Group
+	modTime    time.Time
+	subs       []chan Change
 }
 
 func New(path string) (*Manager, error) {
@@ -64,14 +67,76 @@ func New(path string) (*Manager, error) {
 	return m, nil
 }
 
+// NewScoped accepts only group-scoped capture with explicit start times.
+// Changing the file fences this process until it is restarted on the new policy.
+func NewScoped(path string) (*Manager, error) {
+	raw, err := readScopedPolicy(path)
+	if err != nil {
+		return nil, err
+	}
+	pin := sha256.Sum256(raw)
+	groups, err := parseGroups(raw)
+	if err != nil {
+		return nil, err
+	}
+	m := &Manager{path: path, groups: make(map[string]Group, len(groups)), scopedHash: &pin}
+	if !m.current() {
+		return nil, fmt.Errorf("collector policy changed during startup")
+	}
+	if len(groups) == 0 || len(groups) > 100 {
+		return nil, fmt.Errorf("isolated collector needs an explicit enabled group allowlist")
+	}
+	for _, group := range groups {
+		if !strings.HasSuffix(group.JID, "@g.us") || len(group.Tenants) != 1 || group.Tenants[0] != "intake" || group.StartAt == "" {
+			return nil, fmt.Errorf("isolated collector needs exact Intake group and start-time scope")
+		}
+		m.groups[group.JID] = group
+	}
+	return m, nil
+}
+
+func (m *Manager) current() bool {
+	if m.scopedHash == nil {
+		return true
+	}
+	raw, err := readScopedPolicy(m.path)
+	return err == nil && sha256.Sum256(raw) == *m.scopedHash
+}
+
+func readScopedPolicy(path string) ([]byte, error) {
+	const maxBytes = 256 * 1024
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	body, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err == nil && len(body) > maxBytes {
+		return nil, fmt.Errorf("collector policy exceeds size limit")
+	}
+	return body, err
+}
+
 func Load(path string) ([]Group, time.Time, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	groups, err := parseGroups(b)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return groups, st.ModTime(), nil
+}
+
+func parseGroups(b []byte) ([]Group, error) {
 	var fc fileConfig
 	if err := json.Unmarshal(b, &fc); err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
 	out := make([]Group, 0, len(fc.Groups))
 	seenJID := map[string]bool{}
@@ -83,27 +148,27 @@ func Load(path string) ([]Group, time.Time, error) {
 		jid := strings.TrimSpace(raw.JID)
 		label := strings.TrimSpace(raw.Label)
 		if jid == "" || label == "" {
-			return nil, time.Time{}, fmt.Errorf("every chat needs jid and label")
+			return nil, fmt.Errorf("every chat needs jid and label")
 		}
 		if !supportedChatJID(jid) {
-			return nil, time.Time{}, fmt.Errorf("refusing unsupported chat JID: %s", jid)
+			return nil, fmt.Errorf("refusing unsupported chat JID: %s", jid)
 		}
 		if seenJID[jid] {
-			return nil, time.Time{}, fmt.Errorf("duplicate chat jid: %s", jid)
+			return nil, fmt.Errorf("duplicate chat jid: %s", jid)
 		}
 		if seenLabel[label] {
-			return nil, time.Time{}, fmt.Errorf("duplicate chat label: %s", label)
+			return nil, fmt.Errorf("duplicate chat label: %s", label)
 		}
 		if raw.Tenants == nil {
-			return nil, time.Time{}, fmt.Errorf("chat %s: tenants must be set explicitly (e.g. [\"family\"])", jid)
+			return nil, fmt.Errorf("chat %s: tenants must be set explicitly (e.g. [\"family\"])", jid)
 		}
 		tenants, err := normalizeTenants(*raw.Tenants)
 		if err != nil {
-			return nil, time.Time{}, fmt.Errorf("chat %s tenants: %w", jid, err)
+			return nil, fmt.Errorf("chat %s tenants: %w", jid, err)
 		}
 		if raw.StartAt != "" {
 			if _, err := time.Parse(time.RFC3339, raw.StartAt); err != nil {
-				return nil, time.Time{}, fmt.Errorf("chat %s: invalid start_at", jid)
+				return nil, fmt.Errorf("chat %s: invalid start_at", jid)
 			}
 		}
 		seenJID[jid] = true
@@ -121,14 +186,13 @@ func Load(path string) ([]Group, time.Time, error) {
 			StartAt:             raw.StartAt,
 		})
 	}
-	st, err := os.Stat(path)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	return out, st.ModTime(), nil
+	return out, nil
 }
 
 func (m *Manager) Reload() error {
+	if m.scopedHash != nil {
+		return fmt.Errorf("restart the isolated collector to select a new scope")
+	}
 	groups, mod, err := Load(m.path)
 	if err != nil {
 		return err
@@ -202,9 +266,7 @@ func (m *Manager) Subscribe() <-chan Change {
 }
 
 func (m *Manager) IsAllowed(jid string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	_, ok := m.groups[jid]
+	_, ok := m.Group(jid)
 	return ok
 }
 
@@ -212,7 +274,7 @@ func (m *Manager) Group(jid string) (Group, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	g, ok := m.groups[jid]
-	return g, ok
+	return g, ok && m.current()
 }
 
 // WithGroup holds the current policy through a short local commit. Network I/O
@@ -221,7 +283,7 @@ func (m *Manager) WithGroup(jid string, fn func(Group, bool) error) error {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	g, ok := m.groups[jid]
-	return fn(g, ok)
+	return fn(g, ok && m.current())
 }
 
 func (m *Manager) Groups() []Group {

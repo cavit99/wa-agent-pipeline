@@ -50,12 +50,16 @@ type Event struct {
 // Provider facts from this message only. Quoted content is retained as received;
 // it never authorizes another fetch or counts as an explicit native mention.
 type ProviderContext struct {
-	MentionedJIDs []string `json:"mentionedJids"`
-	SenderJIDs    []string `json:"senderJids"`
-	ReplyToID     string   `json:"replyToId,omitempty"`
-	ReplyToSender string   `json:"replyToSender,omitempty"`
-	QuotedText    string   `json:"quotedText,omitempty"`
-	QuotedType    string   `json:"quotedType,omitempty"`
+	CaptureKind         string   `json:"captureKind,omitempty"`
+	WireMessageID       string   `json:"wireMessageId,omitempty"`
+	ReferencedMessageID string   `json:"referencedMessageId,omitempty"`
+	ObserverFromMe      bool     `json:"observerFromMe,omitempty"`
+	MentionedJIDs       []string `json:"mentionedJids"`
+	SenderJIDs          []string `json:"senderJids"`
+	ReplyToID           string   `json:"replyToId,omitempty"`
+	ReplyToSender       string   `json:"replyToSender,omitempty"`
+	QuotedText          string   `json:"quotedText,omitempty"`
+	QuotedType          string   `json:"quotedType,omitempty"`
 }
 
 type Result struct {

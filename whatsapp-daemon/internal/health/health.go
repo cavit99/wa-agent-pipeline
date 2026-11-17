@@ -47,8 +47,9 @@ func (l *Logger) Printf(format string, args ...any) {
 }
 
 type Status struct {
-	path string
-	mu   sync.Mutex
+	path    string
+	Account string
+	mu      sync.Mutex
 
 	Connected     bool  `json:"connected"`
 	LoggedIn      bool  `json:"logged_in"`
@@ -107,14 +108,15 @@ func (s *Status) Write() error {
 	s.mu.Lock()
 	s.pruneLocked(time.Now().Add(-5 * time.Minute))
 	body := struct {
-		LastMessageAt   int64 `json:"last_message_at"`
-		Connected       bool  `json:"connected"`
-		LoggedIn        bool  `json:"logged_in"`
-		QueueDepth      int   `json:"queue_depth"`
-		IPCListening    bool  `json:"ipc_listening,omitempty"`
-		MediaFailures5m int   `json:"media_failures_5m"`
-		UpdatedAt       int64 `json:"updated_at"`
-	}{s.LastMessageAt, s.Connected, s.LoggedIn, s.QueueDepth, s.IPCListening, len(s.mediaFailures), time.Now().Unix()}
+		LastMessageAt   int64  `json:"last_message_at"`
+		Connected       bool   `json:"connected"`
+		LoggedIn        bool   `json:"logged_in"`
+		QueueDepth      int    `json:"queue_depth"`
+		IPCListening    bool   `json:"ipc_listening,omitempty"`
+		MediaFailures5m int    `json:"media_failures_5m"`
+		UpdatedAt       int64  `json:"updated_at"`
+		Account         string `json:"account,omitempty"`
+	}{s.LastMessageAt, s.Connected, s.LoggedIn, s.QueueDepth, s.IPCListening, len(s.mediaFailures), time.Now().Unix(), s.Account}
 	s.mu.Unlock()
 	b, err := json.MarshalIndent(body, "", "  ")
 	if err != nil {

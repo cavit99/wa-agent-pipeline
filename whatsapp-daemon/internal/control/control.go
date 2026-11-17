@@ -104,7 +104,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if strings.TrimSpace(s.SocketPath) == "" {
 		return fmt.Errorf("missing control socket path")
 	}
-	if s.Executor == nil {
+	if s.Executor == nil && s.Changes == nil {
 		return fmt.Errorf("missing control executor")
 	}
 	if err := prepareSocketPath(s.SocketPath); err != nil {
@@ -246,6 +246,10 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		s.watchChanges(ctx, conn, req, enc)
+		return
+	}
+	if s.Executor == nil {
+		_ = enc.Encode(doneEvent(VerdictError, "backfill is disabled for this collector"))
 		return
 	}
 

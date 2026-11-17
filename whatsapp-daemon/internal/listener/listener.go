@@ -27,11 +27,20 @@ func (h *Handler) Handle(ctx context.Context, ev writer.Event) (bool, error) {
 }
 
 func (h *Handler) HandleResult(ctx context.Context, ev writer.Event) (bool, writer.Result, error) {
-	ev, _, ok := h.ApplyPolicy(ev)
-	if !ok {
-		return false, writer.Result{}, nil
+	var accepted bool
+	var res writer.Result
+	err := h.Config.WithGroup(ev.ChatJID, func(g config.Group, ok bool) error {
+		ev, _, accepted = h.applyGroupPolicy(ev, g, ok)
+		if !accepted {
+			return nil
+		}
+		var err error
+		res, err = h.Store.Write(ctx, ev)
+		return err
+	})
+	if !accepted {
+		return false, writer.Result{}, err
 	}
-	res, err := h.Store.Write(ctx, ev)
 	if err != nil {
 		if len(ev.MediaBytes) > 0 && h.Status != nil {
 			h.Status.MediaFailure(time.Now())
@@ -56,17 +65,18 @@ func (h *Handler) HandleResult(ctx context.Context, ev writer.Event) (bool, writ
 
 func (h *Handler) ApplyPolicy(ev writer.Event) (writer.Event, config.Group, bool) {
 	g, ok := h.Config.Group(ev.ChatJID)
+	return h.applyGroupPolicy(ev, g, ok)
+}
+
+func (h *Handler) applyGroupPolicy(ev writer.Event, g config.Group, ok bool) (writer.Event, config.Group, bool) {
 	if !ok {
 		if h.Log != nil {
 			h.Log.Printf("message_dropped_disallowed chat_jid=%s msg_id=%s", ev.ChatJID, ev.MsgID)
 		}
 		return ev, config.Group{}, false
 	}
-	if g.StartAt != "" {
-		start, err := time.Parse(time.RFC3339, g.StartAt)
-		if err != nil || ev.Timestamp < start.Unix() {
-			return ev, g, false
-		}
+	if !g.AdmitsTimestamp(ev.Timestamp) {
+		return ev, g, false
 	}
 	ev.ChatLabel = g.Label
 	if !g.IngestText {
@@ -82,6 +92,7 @@ func (h *Handler) ApplyPolicy(ev writer.Event) (writer.Event, config.Group, bool
 	}
 	if !g.CopyMedia {
 		ev.MediaBytes = nil
+		ev.MediaRequest = nil
 	}
 	return ev, g, true
 }

@@ -1,5 +1,5 @@
 pragma journal_mode = wal;
-pragma synchronous = normal;
+pragma synchronous = full;
 pragma foreign_keys = on;
 
 create table if not exists whatsapp_groups (
@@ -51,6 +51,18 @@ create index if not exists idx_whatsapp_messages_sender_ts on whatsapp_messages(
 create index if not exists idx_whatsapp_messages_source_pk on whatsapp_messages(source_pk);
 create index if not exists idx_whatsapp_messages_media_hydrated_at on whatsapp_messages(media_hydrated_at) where media_hydrated_at is not null;
 
+-- Only pending provider requests live here. Canonical text and this work item
+-- are committed together; successful hydration retires the exact generation.
+create table if not exists whatsapp_media_work (
+  message_id text primary key references whatsapp_messages(id),
+  version text not null,
+  request blob not null,
+  event_json text not null,
+  run_id text not null,
+  attempts integer not null default 0,
+  next_attempt_at integer not null default 0
+);
+
 create virtual table if not exists whatsapp_messages_fts
 using fts5(id unindexed, text, chat_label, sender_name, media_title);
 
@@ -70,3 +82,5 @@ create table if not exists whatsapp_ingest_runs (
   status text not null,
   error text
 );
+
+create index if not exists whatsapp_media_work_ready on whatsapp_media_work(next_attempt_at,message_id);

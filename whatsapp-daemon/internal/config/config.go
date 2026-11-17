@@ -215,6 +215,15 @@ func (m *Manager) Group(jid string) (Group, bool) {
 	return g, ok
 }
 
+// WithGroup holds the current policy through a short local commit. Network I/O
+// must happen before this call; Reload waits until the commit completes.
+func (m *Manager) WithGroup(jid string, fn func(Group, bool) error) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	g, ok := m.groups[jid]
+	return fn(g, ok)
+}
+
 func (m *Manager) Groups() []Group {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -280,6 +289,15 @@ func normalizeTenants(values []string) ([]string, error) {
 		out = append(out, tenant)
 	}
 	return out, nil
+}
+
+// AdmitsTimestamp applies the current native captured-history cutoff.
+func (g Group) AdmitsTimestamp(ts int64) bool {
+	if g.StartAt == "" {
+		return true
+	}
+	start, err := time.Parse(time.RFC3339, g.StartAt)
+	return err == nil && ts >= start.Unix()
 }
 
 func (g Group) HasTenant(tenant string) bool {

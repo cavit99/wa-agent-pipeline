@@ -90,7 +90,11 @@ func (db *DB) WithTx(fn func() error) error {
 		_ = db.execScript("rollback")
 		return err
 	}
-	return db.execScript("commit")
+	if err := db.execScript("commit"); err != nil {
+		_ = db.execScript("rollback")
+		return err
+	}
+	return nil
 }
 
 func (db *DB) ExecTx(query string, args ...any) error {

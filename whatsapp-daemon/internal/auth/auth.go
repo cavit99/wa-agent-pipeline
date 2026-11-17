@@ -22,6 +22,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"openclaw/whatsapp-daemon/internal/config"
@@ -29,8 +30,6 @@ import (
 	"openclaw/whatsapp-daemon/internal/listener"
 	"openclaw/whatsapp-daemon/internal/writer"
 )
-
-const messageQueueSize = 128
 
 type Options struct {
 	AuthDB  string
@@ -153,48 +152,49 @@ func Serve(ctx context.Context, opts Options) error {
 	}
 
 	serveCtx, cancel := context.WithCancel(ctx)
-	messages := make(chan *events.Message, messageQueueSize)
+	mediaStore, ok := opts.Handler.Store.(durableMediaStore)
+	if !ok {
+		cancel()
+		return fmt.Errorf("durable media store required")
+	}
+	mediaWake := make(chan struct{}, 1)
+	previousCommitted := opts.Handler.OnCommitted
+	opts.Handler.OnCommitted = func(chat string) {
+		if previousCommitted != nil {
+			previousCommitted(chat)
+		}
+		select {
+		case mediaWake <- struct{}{}:
+		default:
+		}
+	}
+	if opts.Health != nil {
+		opts.Health.SetQueueDepth(0)
+	}
+	fatal := make(chan error, 1)
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
-		for {
+		if err := runMedia(serveCtx, bundle.Client, opts, mediaStore, mediaWake); err != nil && serveCtx.Err() == nil {
 			select {
-			case <-serveCtx.Done():
-				return
-			case msg := <-messages:
-				if opts.Health != nil {
-					opts.Health.SetQueueDepth(len(messages))
-				}
-				handleMessage(serveCtx, bundle.Client, opts, msg)
-				if opts.Health != nil {
-					opts.Health.SetQueueDepth(len(messages))
-				}
+			case fatal <- err:
+			default:
 			}
 		}
 	}()
 
-	fatal := make(chan error, 1)
 	connected := make(chan struct{}, 1)
 	onDemandProcessed := make(chan HistorySyncResult, 8)
 	var historySyncs sync.WaitGroup
 	var historySyncMu sync.Mutex
 	historySyncClosed := false
-	handlerID := bundle.Client.AddEventHandler(func(raw any) {
+	handlerID := bundle.Client.AddEventHandlerWithSuccessStatus(func(raw any) bool {
 		if handleConnectionEvent(opts, raw, connected, fatal) {
-			return
+			return true
 		}
 		switch evt := raw.(type) {
 		case *events.Message:
-			select {
-			case messages <- evt:
-				if opts.Health != nil {
-					opts.Health.SetQueueDepth(len(messages))
-				}
-			default:
-				if opts.Log != nil {
-					opts.Log.Printf("message_queue_full chat_jid=%s msg_id=%s", evt.Info.Chat.String(), evt.Info.ID)
-				}
-			}
+			return persistLiveMessage(serveCtx, bundle.Client, opts, evt, fatal)
 		case *events.PairSuccess:
 			if opts.Log != nil {
 				opts.Log.Printf("pair_success_event jid=%s lid=%s platform=%q", evt.ID, evt.LID, evt.Platform)
@@ -206,7 +206,7 @@ func Serve(ctx context.Context, opts Options) error {
 			historySyncMu.Lock()
 			if historySyncClosed {
 				historySyncMu.Unlock()
-				return
+				return true
 			}
 			historySyncs.Add(1)
 			historySyncMu.Unlock()
@@ -232,6 +232,7 @@ func Serve(ctx context.Context, opts Options) error {
 				}
 			}()
 		}
+		return true
 	})
 	defer func() {
 		bundle.Client.RemoveEventHandler(handlerID)
@@ -273,6 +274,22 @@ func Serve(ctx context.Context, opts Options) error {
 	case err := <-fatal:
 		return err
 	}
+}
+
+// Returning false prevents the provider from acknowledging a failed local
+// commit. A reconnect may then redeliver; the canonical write is idempotent.
+func persistLiveMessage(ctx context.Context, client *whatsmeow.Client, opts Options, evt *events.Message, fatal chan<- error) bool {
+	out := handleMessageFrom(ctx, client, opts, evt, messageSourceLive)
+	if out.Err == nil {
+		return true
+	}
+	if ctx.Err() == nil {
+		select {
+		case fatal <- fmt.Errorf("persist live message: %w", out.Err):
+		default:
+		}
+	}
+	return false
 }
 
 type clientBundle struct {
@@ -600,25 +617,13 @@ func handleMessageFrom(ctx context.Context, client *whatsmeow.Client, opts Optio
 		return messageHandleOutcome{}
 	}
 	if group.CopyMedia && media != nil {
-		body, err := client.Download(ctx, media)
+		request, err := downloadRequest(media)
 		if err != nil {
-			health.LogMediaFailure(opts.Log, ev.ChatJID, ev.MsgID, err)
-			if opts.Health != nil {
-				opts.Health.MediaFailure(time.Now())
-			}
-			if source == messageSourceHistorySync && isExpiredMediaDownload(err) {
-				policyEv.MediaHydrationStatus = "failed: expired"
-				policyEv.MediaHydrationAttempts = 1
-				if opts.Log != nil {
-					opts.Log.Printf("history_sync_media_expired chat_jid=%s msg_id=%s", ev.ChatJID, ev.MsgID)
-				}
-			}
-		} else {
-			policyEv.MediaBytes = body
-			if opts.Log != nil {
-				opts.Log.Printf("media_downloaded chat_jid=%s msg_id=%s source=%s bytes=%d", ev.ChatJID, ev.MsgID, source.String(), len(body))
-			}
+			return messageHandleOutcome{Accepted: true, Err: err}
 		}
+		policyEv.MediaRequest = request
+		policyEv.MediaDigest = media.GetFileSHA256()
+		policyEv.MediaHydrationStatus = "pending"
 	}
 	accepted, res, err := opts.Handler.HandleResult(ctx, policyEv)
 	if err != nil && opts.Log != nil {
@@ -629,6 +634,37 @@ func handleMessageFrom(ctx context.Context, client *whatsmeow.Client, opts Optio
 
 func isExpiredMediaDownload(err error) bool {
 	return errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
+}
+
+// Retain download credentials only; excluded captions and quoted text must not
+// bypass ingestion policy through the durable request payload.
+func downloadRequest(media whatsmeow.DownloadableMessage) ([]byte, error) {
+	original, ok := media.(proto.Message)
+	if !ok {
+		return nil, fmt.Errorf("unsupported durable media")
+	}
+	clean := original.ProtoReflect().New()
+	allowed := map[string]bool{"URL": true, "directPath": true, "mediaKey": true, "fileSHA256": true, "fileEncSHA256": true, "fileLength": true, "mediaKeyTimestamp": true, "mimetype": true}
+	original.ProtoReflect().Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		if allowed[string(field.Name())] {
+			clean.Set(field, value)
+		}
+		return true
+	})
+	request := &waE2E.Message{}
+	switch value := clean.Interface().(type) {
+	case *waE2E.ImageMessage:
+		request.ImageMessage = value
+	case *waE2E.DocumentMessage:
+		request.DocumentMessage = value
+	case *waE2E.VideoMessage:
+		request.VideoMessage = value
+	case *waE2E.AudioMessage:
+		request.AudioMessage = value
+	default:
+		return nil, fmt.Errorf("unsupported durable media type")
+	}
+	return proto.Marshal(request)
 }
 
 func normalizeMessage(evt *events.Message) (writer.Event, whatsmeow.DownloadableMessage) {

@@ -42,6 +42,9 @@ type Event struct {
 	MediaHydrationAttempts int
 	SourcePK               int64
 	ProviderContext        *ProviderContext
+	// MediaRequest contains only the provider fields needed for durable hydration.
+	MediaRequest []byte `json:"-"`
+	MediaDigest  []byte `json:"-"`
 }
 
 // Provider facts from this message only. Quoted content is retained as received;
@@ -121,6 +124,7 @@ func (w *Writer) EnsureSchema(ctx context.Context) error {
 		{"media_hydrated_at", "integer"},
 		{"media_hydration_status", "text"},
 		{"media_hydration_attempts", "integer not null default 0"},
+		{"media_request_version", "text"},
 		{"media_surfaced_at", "integer"},
 	}); err != nil {
 		return err
@@ -231,7 +235,7 @@ func (w *Writer) Write(ctx context.Context, ev Event) (Result, error) {
 	res.ID = id
 	var runID string
 	err := w.db.WithTx(func() error {
-		existing, err := w.db.QueryTx("select text_hash,provider_context from whatsapp_messages where id=?", id)
+		existing, err := w.db.QueryTx("select text_hash,provider_context,media_request_version,media_local_path,media_hydration_status from whatsapp_messages where id=?", id)
 		if err != nil {
 			return err
 		}
@@ -242,6 +246,25 @@ func (w *Writer) Write(ctx context.Context, ev Event) (Result, error) {
 		}
 		if len(existing) != 0 && providerContext != nil && existing[0]["provider_context"] != providerContext {
 			res.Updated = true
+		}
+		// Preserve already completed legacy attachments on duplicate delivery. Their
+		// historical source versions must not be replayed by a schema upgrade.
+		if len(existing) > 0 && !res.Updated && existing[0]["media_request_version"] == nil && existing[0]["media_local_path"] != nil {
+			ev.MediaRequest = nil
+			ev.MediaHydrationStatus = ""
+			ev.MediaHydrationAttempts = 0
+		}
+		version, changed := mediaVersion(ev), false
+		if len(ev.MediaRequest) > 0 {
+			changed = len(existing) == 0 || existing[0]["media_request_version"] != version
+			if changed {
+				ev.MediaHydrationStatus = "pending"
+				res.Updated = !res.Inserted
+			} else {
+				// Duplicate delivery must not reset a completed/retrying download.
+				ev.MediaHydrationStatus = ""
+				ev.MediaHydrationAttempts = 0
+			}
 		}
 		mediaHydrationStatus := nullEmpty(ev.MediaHydrationStatus)
 		mediaHydrationAttempts := ev.MediaHydrationAttempts
@@ -289,7 +312,10 @@ func (w *Writer) Write(ctx context.Context, ev Event) (Result, error) {
 			return err
 		}
 		runID, err = w.recordRun(id, now, res, len(ev.MediaBytes) > 0)
-		return err
+		if err != nil {
+			return err
+		}
+		return w.enqueueMediaTx(id, runID, ev, version, changed, now)
 	})
 	if err != nil {
 		return Result{}, err
@@ -426,9 +452,17 @@ func (w *Writer) writeMedia(ev Event) (string, error) {
 	if err = os.Rename(tmp, final); err != nil {
 		return "", err
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	d, err := os.Open(dir)
+	if err != nil {
+		return "", err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return "", syncErr
+	}
+	if closeErr != nil {
+		return "", closeErr
 	}
 	return final, nil
 }

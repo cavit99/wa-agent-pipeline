@@ -19,6 +19,7 @@ import (
 	"openclaw/whatsapp-daemon/internal/config"
 	"openclaw/whatsapp-daemon/internal/control"
 	"openclaw/whatsapp-daemon/internal/health"
+	"openclaw/whatsapp-daemon/internal/lifecycle"
 	"openclaw/whatsapp-daemon/internal/listener"
 	"openclaw/whatsapp-daemon/internal/paths"
 	"openclaw/whatsapp-daemon/internal/unseen"
@@ -45,9 +46,9 @@ func run() (int, error) {
 		return 0, nil
 	}
 	switch mode {
-	case "pair", "pair-serve", "serve", "backfill", "unseen", "cron-check":
+	case "pair", "pair-serve", "managed-serve", "serve", "backfill", "unseen", "cron-check":
 	default:
-		return 1, fmt.Errorf("unknown mode %q; use pair, pair-serve, serve, backfill, unseen, or cron-check", mode)
+		return 1, fmt.Errorf("unknown mode %q; see help for available modes", mode)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -92,8 +93,8 @@ func runDaemonMode(ctx context.Context, home, mode string, args []string) (int, 
 		return 1, err
 	}
 
-	if (*accountRoot == "") != (*account == "") || mode == "pair-serve" && *accountRoot == "" || mode == "pair" && *accountRoot != "" {
-		return 1, fmt.Errorf("isolated accounts require --account-root and --account with serve or pair-serve")
+	if (*accountRoot == "") != (*account == "") || (mode == "pair-serve" || mode == "managed-serve") && *accountRoot == "" || mode == "pair" && *accountRoot != "" {
+		return 1, fmt.Errorf("isolated accounts require --account-root and --account with serve, pair-serve, or managed-serve")
 	}
 	if *accountRoot != "" {
 		if !auth.ValidAccount(*account) {
@@ -110,6 +111,11 @@ func runDaemonMode(ctx context.Context, home, mode string, args []string) (int, 
 			return 1, err
 		}
 		defer lease.Close()
+		if mode != "managed-serve" {
+			if _, err := os.Lstat(filepath.Join(*accountRoot, lifecycle.StateName)); !os.IsNotExist(err) {
+				return 1, fmt.Errorf("this account requires managed-serve")
+			}
+		}
 		*cfgPath = filepath.Join(*accountRoot, "groups.json")
 		*dbPath = filepath.Join(*accountRoot, "messages.sqlite")
 		*mediaRoot = filepath.Join(*accountRoot, "media")
@@ -156,7 +162,7 @@ func runDaemonMode(ctx context.Context, home, mode string, args []string) (int, 
 	h := &listener.Handler{Config: cfg, Store: store, Log: log, Status: status, OnCommitted: changes.Notify}
 	opts := auth.Options{AuthDB: *authDB, Config: cfg, Handler: h, Health: status, Log: log, Account: *account, PairOnStart: mode == "pair-serve"}
 
-	if mode == "serve" || mode == "pair-serve" {
+	if mode == "serve" || mode == "pair-serve" || mode == "managed-serve" {
 		opts.ServeReady = func(ctx context.Context, state auth.ServeState) (io.Closer, error) {
 			srv := &control.Server{
 				SocketPath:    *controlSocket,
@@ -187,6 +193,44 @@ func runDaemonMode(ctx context.Context, home, mode string, args []string) (int, 
 		}
 	}
 
+	if mode == "managed-serve" {
+		groups := cfg.Groups()
+		policy, valid := cfg.ScopedPolicy()
+		if len(groups) != 1 || !valid {
+			return 1, fmt.Errorf("managed pairing requires one exact approved group")
+		}
+		m, err := lifecycle.Open(*accountRoot, *account, groups[0].JID, policy,
+			func() bool { current, ok := cfg.ScopedPolicy(); return ok && current == policy }, status.Ready)
+		if err != nil {
+			return 1, err
+		}
+		manager, err := m.Listen(ctx)
+		if err != nil {
+			return 1, err
+		}
+		defer manager.Close()
+		err = m.Run(ctx, func(call context.Context, path string, qr func(string, time.Duration) error, ready func() error) error {
+			worker := opts
+			handler := *opts.Handler
+			handler.WithCapture = m.WithCapture
+			worker.Handler = &handler
+			worker.AuthDB = path
+			worker.PairOnStart = qr != nil
+			worker.OnPairQR = qr
+			worker.ServeReady = func(ctx context.Context, s auth.ServeState) (io.Closer, error) {
+				if err := ready(); err != nil {
+					return nil, err
+				}
+				return opts.ServeReady(ctx, s)
+			}
+			defer func() { status.SetConnected(false); status.SetIPCListening(false); _ = status.Write() }()
+			return auth.Serve(call, worker)
+		})
+		if err != nil && ctx.Err() == nil {
+			return 1, err
+		}
+		return 0, nil
+	}
 	switch mode {
 	case "pair":
 		return 0, auth.Pair(ctx, opts)
@@ -401,11 +445,12 @@ func (f *optionalFloat) String() string {
 }
 
 func printUsage(out io.Writer) {
-	fmt.Fprintln(out, "Usage: whatsapp-daemon <pair|serve|backfill|unseen|cron-check> [options]")
+	fmt.Fprintln(out, "Usage: whatsapp-daemon <pair|pair-serve|managed-serve|serve|backfill|unseen|cron-check> [options]")
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "Subcommands:")
 	fmt.Fprintln(out, "  pair        create or reuse whatsapp-daemon/auth.db and print a WhatsApp QR code when pairing is needed")
 	fmt.Fprintln(out, "  pair-serve pair an isolated account and continue capturing in the same process")
+	fmt.Fprintln(out, "  managed-serve serve an isolated account with a private pairing and capture control socket")
 	fmt.Fprintln(out, "  serve       require an existing pair, listen for allowlisted group messages, write DB rows, media, health.json, and control.sock")
 	fmt.Fprintln(out, "  backfill    ask the running serve daemon to request ON_DEMAND history sync over control.sock")
 	fmt.Fprintln(out, "  unseen      print unseen parent-group messages for a tenant")

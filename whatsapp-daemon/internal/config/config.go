@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -93,6 +94,16 @@ func NewScoped(path string) (*Manager, error) {
 		m.groups[group.JID] = group
 	}
 	return m, nil
+}
+
+// ScopedPolicy reports the immutable startup policy only while it is current.
+func (m *Manager) ScopedPolicy() (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.scopedHash == nil || !m.current() {
+		return "", false
+	}
+	return hex.EncodeToString(m.scopedHash[:]), true
 }
 
 func (m *Manager) current() bool {

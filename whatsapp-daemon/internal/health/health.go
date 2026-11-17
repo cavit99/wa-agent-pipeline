@@ -64,6 +64,12 @@ func NewStatus(path string) *Status {
 	return &Status{path: path}
 }
 
+func (s *Status) Ready() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Connected && s.LoggedIn && s.IPCListening
+}
+
 func (s *Status) SetConnected(v bool) {
 	s.mu.Lock()
 	s.Connected = v

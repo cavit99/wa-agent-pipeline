@@ -19,6 +19,7 @@ type Handler struct {
 	Log         *health.Logger
 	Status      *health.Status
 	OnCommitted func(string)
+	WithCapture func(func() error) error
 }
 
 func (h *Handler) Handle(ctx context.Context, ev writer.Event) (bool, error) {
@@ -29,15 +30,23 @@ func (h *Handler) Handle(ctx context.Context, ev writer.Event) (bool, error) {
 func (h *Handler) HandleResult(ctx context.Context, ev writer.Event) (bool, writer.Result, error) {
 	var accepted bool
 	var res writer.Result
-	err := h.Config.WithGroup(ev.ChatJID, func(g config.Group, ok bool) error {
-		ev, _, accepted = h.applyGroupPolicy(ev, g, ok)
-		if !accepted {
-			return nil
-		}
-		var err error
-		res, err = h.Store.Write(ctx, ev)
-		return err
-	})
+	commit := func() error {
+		return h.Config.WithGroup(ev.ChatJID, func(g config.Group, ok bool) error {
+			ev, _, accepted = h.applyGroupPolicy(ev, g, ok)
+			if !accepted {
+				return nil
+			}
+			var err error
+			res, err = h.Store.Write(ctx, ev)
+			return err
+		})
+	}
+	var err error
+	if h.WithCapture != nil {
+		err = h.WithCapture(commit)
+	} else {
+		err = commit()
+	}
 	if !accepted {
 		return false, writer.Result{}, err
 	}

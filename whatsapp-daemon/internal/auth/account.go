@@ -28,7 +28,7 @@ func matchesAccount(jid *types.JID, expected string) bool {
 	return jid != nil && ValidAccount(expected) && jid.ToNonAD().String() == expected
 }
 
-func pairInPlace(ctx context.Context, client *whatsmeow.Client, fatal <-chan error) error {
+func pairInPlace(ctx context.Context, client *whatsmeow.Client, fatal <-chan error, report func(string, time.Duration) error) error {
 	pairCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	qrs, err := client.GetQRChannel(pairCtx)
@@ -50,10 +50,18 @@ func pairInPlace(ctx context.Context, client *whatsmeow.Client, fatal <-chan err
 			}
 			switch qr.Event {
 			case whatsmeow.QRChannelEventCode:
-				fmt.Fprintln(os.Stdout, "Scan from the intended WhatsApp account's Linked Devices screen.")
-				qrterminal.GenerateHalfBlock(qr.Code, qrterminal.L, os.Stdout)
+				if report != nil {
+					if err := report(qr.Code, qr.Timeout); err != nil {
+						return err
+					}
+				} else {
+					fmt.Fprintln(os.Stdout, "Scan from the intended WhatsApp account's Linked Devices screen.")
+					qrterminal.GenerateHalfBlock(qr.Code, qrterminal.L, os.Stdout)
+				}
 			case whatsmeow.QRChannelSuccess.Event:
-				fmt.Fprintln(os.Stdout, "WhatsApp linked. This process will continue capturing the registered groups.")
+				if report == nil {
+					fmt.Fprintln(os.Stdout, "WhatsApp linked. This process will continue capturing the registered groups.")
+				}
 				return nil
 			default:
 				if qr.Error != nil {

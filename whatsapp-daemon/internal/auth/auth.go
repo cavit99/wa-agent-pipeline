@@ -35,6 +35,7 @@ type Options struct {
 	AuthDB      string
 	Account     string
 	PairOnStart bool
+	OnPairQR    func(string, time.Duration) error
 	Config      *config.Manager
 	Handler     *listener.Handler
 	Health      *health.Status
@@ -253,7 +254,7 @@ func Serve(ctx context.Context, opts Options) error {
 	}()
 
 	if unpaired {
-		if err := pairInPlace(serveCtx, bundle.Client, fatal); err != nil {
+		if err := pairInPlace(serveCtx, bundle.Client, fatal, opts.OnPairQR); err != nil {
 			return err
 		}
 	} else if err := bundle.Client.ConnectContext(serveCtx); err != nil {

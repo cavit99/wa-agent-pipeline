@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,6 +72,75 @@ func TestWriteIsIdempotentAndRefreshesFTS(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0]["text"] != "hello" {
 		t.Fatalf("fts not refreshed: %#v", rows)
+	}
+}
+
+func TestProviderContextSurvivesOlderEventReplay(t *testing.T) {
+	w := newTestWriter(t)
+	ev := Event{ChatJID: "120@g.us", MsgID: "CTX", Timestamp: 1714470000, Text: "actual message", ProviderContext: &ProviderContext{MentionedJIDs: []string{"999@s.whatsapp.net"}, QuotedText: "quoted evidence"}}
+	first, err := w.Write(context.Background(), ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev.ProviderContext = nil
+	if _, err := w.Write(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := w.db.Query("select provider_context from whatsapp_messages where id=?", first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || !strings.Contains(rows[0]["provider_context"].(string), "999@s.whatsapp.net") {
+		t.Fatal("older replay erased known provider facts")
+	}
+}
+
+func TestProviderContextMigratesPriorRowsAndMedia(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "previous.sqlite")
+	media := filepath.Join(dir, "original.pdf")
+	if err := os.WriteFile(media, []byte("original attachment"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sqlite.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, _ := splitSchema()
+	base = strings.Replace(base, "  provider_context text,\n", "", 1)
+	if err := db.ExecScript(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("insert into whatsapp_groups(jid,label,updated_at) values(?,?,?)", "120@g.us", "office", 1714470000); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`insert into whatsapp_messages(id,source_pk,chat_jid,chat_label,msg_id,ts,from_me,text,raw_type,text_hash,ingested_at,media_local_path,media_hydration_status)
+	values(?,?,?,?,?,?,?,?,?,?,?,?,?)`, "prior-row", 7, "120@g.us", "office", "old-original", 1714470000, false, "retained body and quote", 1, "unchanged-hash", 1714470001, media, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		w, err := New(file, filepath.Join(dir, "cache"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := w.db.Query("select id,source_pk,msg_id,ts,text,text_hash,media_local_path,media_hydration_status,provider_context from whatsapp_messages")
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("previous rows changed: %v %#v", err, rows)
+		}
+		r := rows[0]
+		if r["id"] != "prior-row" || r["source_pk"] != int64(7) || r["msg_id"] != "old-original" || r["ts"] != int64(1714470000) || r["text"] != "retained body and quote" || r["text_hash"] != "unchanged-hash" || r["media_local_path"] != media || r["media_hydration_status"] != "ok" || r["provider_context"] != nil {
+			t.Fatalf("migration rewrote previous evidence: %#v", r)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		bytes, err := os.ReadFile(media)
+		if err != nil || string(bytes) != "original attachment" {
+			t.Fatal("original media changed")
+		}
 	}
 }
 

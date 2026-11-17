@@ -33,6 +33,7 @@ create table if not exists whatsapp_messages (
   media_url text,
   media_size integer,
   text_hash text not null,
+  provider_context text,
   ingested_at integer not null,
   deleted_or_missing integer not null default 0,
   media_local_path text,

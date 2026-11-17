@@ -27,6 +27,21 @@ type historySyncStore struct {
 	events []writer.Event
 }
 
+func TestProviderMentionsDoNotInheritQuotedMentions(t *testing.T) {
+	quoted := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("Quoted project details"), ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"999@s.whatsapp.net"}}}}
+	info := &waE2E.ContextInfo{StanzaID: proto.String("original"), Participant: proto.String("111@s.whatsapp.net"), QuotedMessage: quoted}
+	message := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("Merid 999, a plain reply"), ContextInfo: info}}
+	event, _ := normalizeMessage(&events.Message{Message: message})
+	if event.ProviderContext == nil || len(event.ProviderContext.MentionedJIDs) != 0 || event.ProviderContext.QuotedText != "Quoted project details" {
+		t.Fatalf("quote changed explicit mention facts: %#v", event.ProviderContext)
+	}
+	info.MentionedJID = []string{"999@s.whatsapp.net"}
+	event, _ = normalizeMessage(&events.Message{Message: message})
+	if len(event.ProviderContext.MentionedJIDs) != 1 || event.ProviderContext.MentionedJIDs[0] != "999@s.whatsapp.net" {
+		t.Fatal("actual provider mention lost")
+	}
+}
+
 func TestNormalizePollCreationAndVote(t *testing.T) {
 	poll := &waE2E.PollCreationMessage{
 		Name: proto.String("Sunday match availability"),

@@ -40,27 +40,32 @@ const (
 )
 
 type Request struct {
-	Op          string `json:"op"`
-	ChatJID     string `json:"chat_jid"`
-	Tenant      string `json:"tenant,omitempty"`
-	AnchorMsgID string `json:"anchor_msg_id,omitempty"`
-	BeforeUnix  int64  `json:"before_unix,omitempty"`
-	Limit       int    `json:"limit,omitempty"`
+	Op           string   `json:"op"`
+	ChatJID      string   `json:"chat_jid"`
+	Tenant       string   `json:"tenant,omitempty"`
+	AnchorMsgID  string   `json:"anchor_msg_id,omitempty"`
+	BeforeUnix   int64    `json:"before_unix,omitempty"`
+	Limit        int      `json:"limit,omitempty"`
+	ChatJIDs     []string `json:"chat_jids,omitempty"`
+	DeadlineAtMS int64    `json:"deadline_at_ms,omitempty"`
+	// A provider header is only a history request anchor, never an archive row.
+	CapturedAnchor *Anchor `json:"captured_anchor,omitempty"`
 }
 
 type Event struct {
-	Event          string   `json:"event"`
-	SendID         string   `json:"send_id,omitempty"`
-	Anchor         *Anchor  `json:"anchor,omitempty"`
-	Requested      int      `json:"requested,omitempty"`
-	Messages       int      `json:"messages,omitempty"`
-	MediaEnvelopes int      `json:"media_envelopes,omitempty"`
-	Chats          []string `json:"chats,omitempty"`
-	RowsInserted   int      `json:"rows_inserted,omitempty"`
-	RowsUpdated    int      `json:"rows_updated,omitempty"`
-	MediaHydrated  int      `json:"media_hydrated,omitempty"`
-	Verdict        string   `json:"verdict,omitempty"`
-	Reason         string   `json:"reason,omitempty"`
+	Event          string         `json:"event"`
+	SendID         string         `json:"send_id,omitempty"`
+	Anchor         *Anchor        `json:"anchor,omitempty"`
+	Requested      int            `json:"requested,omitempty"`
+	Messages       int            `json:"messages,omitempty"`
+	MediaEnvelopes int            `json:"media_envelopes,omitempty"`
+	Chats          []string       `json:"chats,omitempty"`
+	RowsInserted   int            `json:"rows_inserted,omitempty"`
+	RowsUpdated    int            `json:"rows_updated,omitempty"`
+	MediaHydrated  int            `json:"media_hydrated,omitempty"`
+	Verdict        string         `json:"verdict,omitempty"`
+	Reason         string         `json:"reason,omitempty"`
+	GroupMetadata  *GroupMetadata `json:"group_metadata,omitempty"`
 }
 
 type Anchor struct {
@@ -76,12 +81,13 @@ type Executor interface {
 }
 
 type Server struct {
-	SocketPath string
-	Config     *config.Manager
-	Executor   Executor
-	Status     *health.Status
-	Log        *health.Logger
-	Changes    *Changes
+	SocketPath    string
+	Config        *config.Manager
+	Executor      Executor
+	Status        *health.Status
+	Log           *health.Logger
+	Changes       *Changes
+	GroupMetadata GroupMetadataReader
 
 	listener  *net.UnixListener
 	cancel    context.CancelFunc
@@ -180,7 +186,7 @@ func (s *Server) acceptLoop(ctx context.Context) {
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
-	dec := json.NewDecoder(conn)
+	dec := json.NewDecoder(io.LimitReader(conn, 16384))
 	enc := json.NewEncoder(conn)
 	var req Request
 	if err := dec.Decode(&req); err != nil {
@@ -188,6 +194,26 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
+	if req.Op == OpGroupMetadata {
+		until := time.UnixMilli(req.DeadlineAtMS)
+		if !until.After(time.Now()) || time.Until(until) > 8*time.Second || s.GroupMetadata == nil {
+			_ = enc.Encode(doneEvent(VerdictError, "group metadata reader and original deadline required"))
+			return
+		}
+		_ = conn.SetDeadline(until)
+		metadata, err := s.GroupMetadata.Read(ctx, req)
+		if err != nil {
+			_ = enc.Encode(doneEvent(VerdictError, err.Error()))
+			return
+		}
+		data, err := json.Marshal(Event{Event: EventDone, Verdict: VerdictViable, GroupMetadata: metadata})
+		if err != nil || len(data)+1 > MaxGroupMetadataBytes {
+			_ = enc.Encode(doneEvent(VerdictError, "group metadata response too large"))
+			return
+		}
+		_, _ = conn.Write(append(data, '\n'))
+		return
+	}
 	req = normalizeRequest(req)
 	if req.Op != OpBackfill && req.Op != OpWatch {
 		_ = enc.Encode(doneEvent(VerdictError, fmt.Sprintf("unsupported op %q", req.Op)))
@@ -211,6 +237,10 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 	if req.Op == OpWatch {
+		if req.CapturedAnchor != nil {
+			_ = enc.Encode(doneEvent(VerdictError, "captured anchor is only valid for backfill"))
+			return
+		}
 		if req.Tenant == "" || len(group.Tenants) != 1 || !group.HasTenant(req.Tenant) {
 			_ = enc.Encode(doneEvent(VerdictError, "change subscription requires an exact single-tenant chat"))
 			return
@@ -219,6 +249,12 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
+	if req.CapturedAnchor != nil {
+		if err := validateCapturedAnchor(req, group, time.Now()); err != nil {
+			_ = enc.Encode(doneEvent(VerdictError, err.Error()))
+			return
+		}
+	}
 	s.requestMu.Lock()
 	defer s.requestMu.Unlock()
 	done, err := s.Executor.Execute(ctx, req, func(evt Event) error {
@@ -275,6 +311,7 @@ func prepareSocketPath(path string) error {
 
 type DaemonBackfillExecutor struct {
 	DBPath   string
+	Config   *config.Manager
 	Client   *whatsmeow.Client
 	OnDemand <-chan auth.HistorySyncResult
 	Log      *health.Logger
@@ -341,6 +378,26 @@ func (e *DaemonBackfillExecutor) Execute(ctx context.Context, req Request, emit 
 }
 
 func (e *DaemonBackfillExecutor) resolveAnchor(ctx context.Context, req Request) (backfill.Anchor, error) {
+	if req.CapturedAnchor != nil {
+		if err := ctx.Err(); err != nil {
+			return backfill.Anchor{}, err
+		}
+		if e.Config == nil || e.Client == nil || e.Client.Store == nil || e.Client.Store.ID == nil {
+			return backfill.Anchor{}, fmt.Errorf("captured anchor requires the current paired daemon owner")
+		}
+		group, ok := e.Config.Group(req.ChatJID)
+		if !ok {
+			return backfill.Anchor{}, fmt.Errorf("chat_jid is not in the WhatsApp allowlist")
+		}
+		now := time.Now
+		if e.Now != nil {
+			now = e.Now
+		}
+		if err := validateCapturedAnchor(req, group, now()); err != nil {
+			return backfill.Anchor{}, err
+		}
+		return capturedProviderAnchor(*req.CapturedAnchor, *e.Client.Store.ID, e.Client.Store.LID)
+	}
 	if strings.TrimSpace(e.DBPath) == "" {
 		return backfill.Anchor{}, fmt.Errorf("missing message database path")
 	}

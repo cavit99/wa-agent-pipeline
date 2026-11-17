@@ -22,6 +22,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"openclaw/whatsapp-daemon/internal/config"
 	"openclaw/whatsapp-daemon/internal/health"
@@ -649,6 +650,11 @@ func normalizeMessage(evt *events.Message) (writer.Event, whatsmeow.Downloadable
 		ev.MessageType = fallbackMessageType(info.Type)
 		return ev, nil
 	}
+	ev.ProviderContext = providerContext(msg)
+	ev.ProviderContext.SenderJIDs = []string{info.Sender.String()}
+	if !info.SenderAlt.IsEmpty() {
+		ev.ProviderContext.SenderJIDs = append(ev.ProviderContext.SenderJIDs, info.SenderAlt.String())
+	}
 
 	ev.Text = firstText(msg.GetConversation())
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
@@ -699,6 +705,51 @@ func normalizeMessage(evt *events.Message) (writer.Event, whatsmeow.Downloadable
 		ev.MessageType = fallbackMessageType(info.Type)
 	}
 	return ev, nil
+}
+
+func providerContext(msg *waE2E.Message) *writer.ProviderContext {
+	result := &writer.ProviderContext{MentionedJIDs: []string{}}
+	// Inspect top-level context only. Mentions inside a quoted message are not
+	// mentions in this message, and quote media credentials are never retained.
+	msg.ProtoReflect().Range(func(_ protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		if !value.IsValid() {
+			return true
+		}
+		message, ok := value.Interface().(protoreflect.Message)
+		if !ok {
+			return true
+		}
+		contextual, ok := message.Interface().(interface{ GetContextInfo() *waE2E.ContextInfo })
+		if !ok {
+			return true
+		}
+		info := contextual.GetContextInfo()
+		if info == nil {
+			return true
+		}
+		result.MentionedJIDs = append(result.MentionedJIDs, info.GetMentionedJID()...)
+		if info.GetStanzaID() != "" {
+			result.ReplyToID, result.ReplyToSender = info.GetStanzaID(), info.GetParticipant()
+			if quoted := info.GetQuotedMessage(); quoted != nil {
+				result.QuotedText = firstText(quoted.GetConversation(), quoted.GetExtendedTextMessage().GetText(),
+					quoted.GetImageMessage().GetCaption(), quoted.GetVideoMessage().GetCaption(), quoted.GetDocumentMessage().GetCaption())
+				switch {
+				case quoted.GetImageMessage() != nil:
+					result.QuotedType = "image"
+				case quoted.GetDocumentMessage() != nil:
+					result.QuotedType = "document"
+				case quoted.GetVideoMessage() != nil:
+					result.QuotedType = "video"
+				case quoted.GetAudioMessage() != nil:
+					result.QuotedType = "audio"
+				default:
+					result.QuotedType = "text"
+				}
+			}
+		}
+		return true
+	})
+	return result
 }
 
 func pollCreation(msg *waE2E.Message) *waE2E.PollCreationMessage {

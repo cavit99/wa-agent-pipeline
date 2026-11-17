@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"openclaw/whatsapp-daemon/internal/config"
 	"openclaw/whatsapp-daemon/internal/writer"
@@ -31,6 +32,25 @@ func TestHandlerDropsDisallowedChats(t *testing.T) {
 	}
 	if accepted || store.calls != 0 {
 		t.Fatalf("disallowed message was written")
+	}
+}
+
+func TestCutoffRefusesOldOriginalBeforeMediaOrPersistence(t *testing.T) {
+	cfg := managerFor(t, `{"enabled":true,"groups":[{"jid":"120@g.us","label":"office","tenants":["main"],"copy_media":true,"start_at":"2026-11-09T00:00:00Z"}]}`)
+	store := &fakeStore{}
+	h := &Handler{Config: cfg, Store: store}
+	start, _ := time.Parse(time.RFC3339, "2026-11-09T00:00:00Z")
+	old := writer.Event{ChatJID: "120@g.us", MsgID: "old", Timestamp: start.Unix() - 1, Text: "older original", MediaBytes: []byte("old media")}
+	if _, _, ok := h.ApplyPolicy(old); ok {
+		t.Fatal("older source admitted for media processing")
+	}
+	if accepted, err := h.Handle(context.Background(), old); err != nil || accepted || store.calls != 0 {
+		t.Fatal("older source persisted")
+	}
+	old.Timestamp = start.Unix()
+	old.MsgID = "recent"
+	if accepted, err := h.Handle(context.Background(), old); err != nil || !accepted || store.calls != 1 {
+		t.Fatal("cutoff source not retained")
 	}
 }
 

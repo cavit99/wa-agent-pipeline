@@ -118,13 +118,15 @@ func runDaemonMode(ctx context.Context, home, mode string, args []string) (int, 
 	if mode == "serve" {
 		opts.ServeReady = func(ctx context.Context, state auth.ServeState) (io.Closer, error) {
 			srv := &control.Server{
-				SocketPath: *controlSocket,
-				Config:     cfg,
-				Status:     status,
-				Log:        log,
-				Changes:    changes,
+				SocketPath:    *controlSocket,
+				Config:        cfg,
+				Status:        status,
+				Log:           log,
+				Changes:       changes,
+				GroupMetadata: control.NewGroupMetadataExecutor(state.Client, cfg),
 				Executor: &control.DaemonBackfillExecutor{
 					DBPath:   *dbPath,
+					Config:   cfg,
 					Client:   state.Client,
 					OnDemand: state.OnDemandProcessed,
 					Log:      log,
@@ -197,6 +199,9 @@ func runBackfillClient(ctx context.Context, home string, args []string) (int, er
 	tenant := fs.String("tenant", "", "optional tenant ownership check for this chat JID")
 	beforeRaw := fs.String("before", "", "anchor before this timestamp: unix seconds, RFC3339, or YYYY-MM-DD")
 	anchorMsgID := fs.String("anchor-msg-id", "", "optional exact local anchor message id")
+	capturedSender := fs.String("captured-anchor-sender", "", "exact captured provider-header sender; requires anchor-msg-id and captured-anchor-at")
+	capturedAt := fs.String("captured-anchor-at", "", "captured provider-header timestamp; does not create an archive row")
+	capturedFromMe := fs.Bool("captured-anchor-from-me", false, "whether the captured header sender is the currently paired daemon")
 	limit := fs.Int("limit", backfill.DefaultChunkSize, "maximum messages to request; capped at 50")
 	controlSocket := fs.String("control-socket", control.DefaultSocketPath(home), "daemon control socket path")
 	if err := fs.Parse(args); err != nil {
@@ -216,14 +221,27 @@ func runBackfillClient(ctx context.Context, home string, args []string) (int, er
 	if !before.IsZero() {
 		beforeUnix = before.Unix()
 	}
+	var captured *control.Anchor
+	if *capturedSender != "" || *capturedAt != "" || *capturedFromMe {
+		if *anchorMsgID == "" || *capturedSender == "" || *capturedAt == "" || beforeUnix != 0 {
+			return 1, fmt.Errorf("captured anchor requires exact message id, sender and timestamp, without before")
+		}
+		at, err := backfill.ParseTimestamp(*capturedAt)
+		if err != nil || at.IsZero() {
+			return 1, fmt.Errorf("invalid captured anchor timestamp")
+		}
+		captured = &control.Anchor{ChatJID: *chatJID, MsgID: *anchorMsgID, SenderJID: *capturedSender, Timestamp: at.Unix(), FromMe: *capturedFromMe}
+		*anchorMsgID = ""
+	}
 	return control.RunBackfillClient(ctx, control.ClientOptions{
 		SocketPath: *controlSocket,
 		Request: control.Request{
-			ChatJID:     *chatJID,
-			Tenant:      *tenant,
-			AnchorMsgID: *anchorMsgID,
-			BeforeUnix:  beforeUnix,
-			Limit:       *limit,
+			ChatJID:        *chatJID,
+			Tenant:         *tenant,
+			AnchorMsgID:    *anchorMsgID,
+			BeforeUnix:     beforeUnix,
+			Limit:          *limit,
+			CapturedAnchor: captured,
 		},
 		Out:   os.Stdout,
 		Human: term.IsTerminal(int(os.Stdout.Fd())),

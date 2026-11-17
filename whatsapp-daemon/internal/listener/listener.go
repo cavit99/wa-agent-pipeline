@@ -62,9 +62,16 @@ func (h *Handler) ApplyPolicy(ev writer.Event) (writer.Event, config.Group, bool
 		}
 		return ev, config.Group{}, false
 	}
+	if g.StartAt != "" {
+		start, err := time.Parse(time.RFC3339, g.StartAt)
+		if err != nil || ev.Timestamp < start.Unix() {
+			return ev, g, false
+		}
+	}
 	ev.ChatLabel = g.Label
 	if !g.IngestText {
 		ev.Text = ""
+		ev.ProviderContext = nil
 	}
 	if !g.IngestMediaMetadata {
 		ev.MediaType = ""

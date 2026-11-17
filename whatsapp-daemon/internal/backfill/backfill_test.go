@@ -27,6 +27,23 @@ type captureStore struct {
 	events []writer.Event
 }
 
+func TestCapturedHeaderHistoryStillAppliesGroupCutoffBeforeStore(t *testing.T) {
+	cutoff := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC).Unix()
+	cfg := configFor(t, `{"enabled":true,"groups":[{"jid":"120@g.us","label":"allowed","tenants":["main"],"copy_media":false,"start_at":"2026-11-09T00:00:00Z"}]}`)
+	store := &captureStore{}
+	handler := &listener.Handler{Config: cfg, Store: store}
+	anchor := Anchor{ChatJID: "120@g.us", MsgID: "captured-header-only", SenderJID: "491@s.whatsapp.net", Timestamp: cutoff + 3600}
+	event := &events.HistorySync{Data: &waHistorySync.HistorySync{SyncType: waHistorySync.HistorySync_ON_DEMAND.Enum(), Conversations: []*waHistorySync.Conversation{
+		historyConversation("120@g.us", historyImageMessage("120@g.us", "before-cutoff", "491@s.whatsapp.net", uint64(cutoff-1), "old"), historyImageMessage("120@g.us", "returned-real-envelope", "491@s.whatsapp.net", uint64(cutoff+1), "after")),
+	}}}
+	if _, err := ProcessOnDemand(context.Background(), &whatsmeow.Client{}, auth.Options{Config: cfg, Handler: handler}, event, anchor, time.Unix(cutoff+7200, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.events) != 1 || store.events[0].MsgID != "returned-real-envelope" {
+		t.Fatalf("header or pre-cutoff data entered store: %#v", store.events)
+	}
+}
+
 func (s *captureStore) Write(_ context.Context, ev writer.Event) (writer.Result, error) {
 	s.events = append(s.events, ev)
 	return writer.Result{ID: ev.MsgID, Inserted: true}, nil

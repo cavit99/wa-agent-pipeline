@@ -23,6 +23,7 @@ type Group struct {
 	CopyMedia           bool     `json:"copy_media"`
 	IndexEmbeddings     bool     `json:"index_embeddings"`
 	RetentionDays       *int     `json:"retention_days"`
+	StartAt             string   `json:"start_at,omitempty"`
 }
 
 type fileConfig struct {
@@ -40,6 +41,7 @@ type rawGroup struct {
 	CopyMedia           *bool     `json:"copy_media"`
 	IndexEmbeddings     *bool     `json:"index_embeddings"`
 	RetentionDays       *int      `json:"retention_days"`
+	StartAt             string    `json:"start_at"`
 }
 
 type Change struct {
@@ -99,6 +101,11 @@ func Load(path string) ([]Group, time.Time, error) {
 		if err != nil {
 			return nil, time.Time{}, fmt.Errorf("chat %s tenants: %w", jid, err)
 		}
+		if raw.StartAt != "" {
+			if _, err := time.Parse(time.RFC3339, raw.StartAt); err != nil {
+				return nil, time.Time{}, fmt.Errorf("chat %s: invalid start_at", jid)
+			}
+		}
 		seenJID[jid] = true
 		seenLabel[label] = true
 		out = append(out, Group{
@@ -111,6 +118,7 @@ func Load(path string) ([]Group, time.Time, error) {
 			CopyMedia:           boolDefault(raw.CopyMedia, false),
 			IndexEmbeddings:     boolDefault(raw.IndexEmbeddings, false),
 			RetentionDays:       raw.RetentionDays,
+			StartAt:             raw.StartAt,
 		})
 	}
 	st, err := os.Stat(path)
@@ -286,7 +294,7 @@ func (g Group) HasTenant(tenant string) bool {
 func sameGroup(a, b Group) bool {
 	if a.JID != b.JID || a.Label != b.Label || a.Purpose != b.Purpose ||
 		a.IngestText != b.IngestText || a.IngestMediaMetadata != b.IngestMediaMetadata ||
-		a.CopyMedia != b.CopyMedia || a.IndexEmbeddings != b.IndexEmbeddings {
+		a.CopyMedia != b.CopyMedia || a.IndexEmbeddings != b.IndexEmbeddings || a.StartAt != b.StartAt {
 		return false
 	}
 	if !sameStrings(a.Tenants, b.Tenants) {

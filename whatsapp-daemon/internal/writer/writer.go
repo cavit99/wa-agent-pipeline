@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,6 +41,18 @@ type Event struct {
 	MediaHydrationStatus   string
 	MediaHydrationAttempts int
 	SourcePK               int64
+	ProviderContext        *ProviderContext
+}
+
+// Provider facts from this message only. Quoted content is retained as received;
+// it never authorizes another fetch or counts as an explicit native mention.
+type ProviderContext struct {
+	MentionedJIDs []string `json:"mentionedJids"`
+	SenderJIDs    []string `json:"senderJids"`
+	ReplyToID     string   `json:"replyToId,omitempty"`
+	ReplyToSender string   `json:"replyToSender,omitempty"`
+	QuotedText    string   `json:"quotedText,omitempty"`
+	QuotedType    string   `json:"quotedType,omitempty"`
 }
 
 type Result struct {
@@ -98,6 +111,7 @@ func (w *Writer) EnsureSchema(ctx context.Context) error {
 		return err
 	}
 	if err := w.addMissingColumns("whatsapp_messages", []columnMigration{
+		{"provider_context", "text"},
 		{"media_url", "text"},
 		{"media_size", "integer"},
 		{"deleted_or_missing", "integer not null default 0"},
@@ -205,17 +219,28 @@ func (w *Writer) Write(ctx context.Context, ev Event) (Result, error) {
 	id := StableMessageID(ev.ChatJID, ev.MsgID, ev.SenderJID, ev.Timestamp, ev.SourcePK)
 	now := w.now().Unix()
 	thash := TextHash(ev.Text, ev.MediaTitle)
+	var providerContext any
+	if ev.ProviderContext != nil {
+		data, err := json.Marshal(ev.ProviderContext)
+		if err != nil {
+			return Result{}, err
+		}
+		providerContext = string(data)
+	}
 	var res Result
 	res.ID = id
 	var runID string
 	err := w.db.WithTx(func() error {
-		existing, err := w.db.QueryTx("select text_hash from whatsapp_messages where id=?", id)
+		existing, err := w.db.QueryTx("select text_hash,provider_context from whatsapp_messages where id=?", id)
 		if err != nil {
 			return err
 		}
 		if len(existing) == 0 {
 			res.Inserted = true
 		} else if existing[0]["text_hash"] != thash {
+			res.Updated = true
+		}
+		if len(existing) != 0 && providerContext != nil && existing[0]["provider_context"] != providerContext {
 			res.Updated = true
 		}
 		mediaHydrationStatus := nullEmpty(ev.MediaHydrationStatus)
@@ -229,8 +254,8 @@ func (w *Writer) Write(ctx context.Context, ev Event) (Result, error) {
 			`insert into whatsapp_messages(
 			  id,source_pk,chat_jid,chat_label,msg_id,sender_jid,sender_name,ts,from_me,text,raw_type,
 			  message_type,media_type,media_title,media_path,media_url,media_size,text_hash,ingested_at,deleted_or_missing,
-			  media_hydration_status,media_hydration_attempts
-			) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)
+			  media_hydration_status,media_hydration_attempts,provider_context
+			) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)
 			on conflict(id) do update set
 			  sender_name=excluded.sender_name,
 			  text=excluded.text,
@@ -243,6 +268,7 @@ func (w *Writer) Write(ctx context.Context, ev Event) (Result, error) {
 			  text_hash=excluded.text_hash,
 			  ingested_at=excluded.ingested_at,
 			  deleted_or_missing=0,
+			  provider_context=coalesce(excluded.provider_context,whatsapp_messages.provider_context),
 			  media_hydration_status=case
 			    when excluded.media_hydration_status is not null then excluded.media_hydration_status
 			    else whatsapp_messages.media_hydration_status
@@ -255,7 +281,7 @@ func (w *Writer) Write(ctx context.Context, ev Event) (Result, error) {
 			nullEmpty(ev.SenderName), ev.Timestamp, ev.FromMe, nullEmpty(ev.Text), ev.RawType,
 			nullEmpty(ev.MessageType), nullEmpty(ev.MediaType), nullEmpty(ev.MediaTitle),
 			nullEmpty(ev.MediaPath), nullEmpty(ev.MediaURL), nullZero(ev.MediaSize), thash, now,
-			mediaHydrationStatus, mediaHydrationAttempts,
+			mediaHydrationStatus, mediaHydrationAttempts, providerContext,
 		); err != nil {
 			return err
 		}

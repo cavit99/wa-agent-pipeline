@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"openclaw/whatsapp-daemon/internal/sqlite"
 	"openclaw/whatsapp-daemon/internal/writer"
 )
 
@@ -64,12 +65,12 @@ func TestTenantGroupJIDsDisabledReturnsEmpty(t *testing.T) {
 }
 
 func TestRunFormatsMessagesAdvancesCursorAndMarksHydratedRows(t *testing.T) {
-	db, err := sql.Open("sqlite3", ":memory:")
+	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(schemaWithoutFTS()); err != nil {
+	if _, err := db.Exec(writer.Schema); err != nil {
 		t.Fatal(err)
 	}
 	insertGroup(t, db, "family@g.us", "Family Chat")
@@ -81,7 +82,7 @@ func TestRunFormatsMessagesAdvancesCursorAndMarksHydratedRows(t *testing.T) {
 		ChatJID:            "family@g.us",
 		ChatLabel:          "Family Chat",
 		MsgID:              "old-image",
-		SenderName:         "Mia",
+		SenderName:         "Sam",
 		TS:                 1777620600,
 		MessageType:        "image",
 		MediaPath:          "/cache/photo.jpg",
@@ -95,7 +96,7 @@ func TestRunFormatsMessagesAdvancesCursorAndMarksHydratedRows(t *testing.T) {
 		ChatJID:     "family@g.us",
 		ChatLabel:   "Family Chat",
 		MsgID:       "new-text",
-		SenderName:  "Alex",
+		SenderName:  "Example Sender",
 		TS:          1777623120,
 		Text:        "Hello\nfamily",
 		MessageType: "text",
@@ -127,7 +128,7 @@ func TestRunFormatsMessagesAdvancesCursorAndMarksHydratedRows(t *testing.T) {
 		ChatJID:     "main@g.us",
 		ChatLabel:   "Main Chat",
 		MsgID:       "other-tenant",
-		SenderName:  "Pat",
+		SenderName:  "Other Sender",
 		TS:          1777624200,
 		Text:        "not visible",
 		MessageType: "text",
@@ -174,8 +175,8 @@ func TestRunFormatsMessagesAdvancesCursorAndMarksHydratedRows(t *testing.T) {
 		"## Family Chat — jid: `family@g.us`  (2 messages)\n" +
 		"\n" +
 		"### New messages\n" +
-		"- [Fri 01 May 2026 07:30] [Mia] [image: *.jpg] → extracted (ocr): Schedule / changed\n" +
-		"- [Fri 01 May 2026 08:12] [Alex] Hello / family\n" +
+		"- [Fri 01 May 2026 07:30] [Sam] [image: *.jpg] → extracted (ocr): Schedule / changed\n" +
+		"- [Fri 01 May 2026 08:12] [Example Sender] Hello / family\n" +
 		"\n" +
 		"## Shared Chat — jid: `shared@g.us`  (1 messages)\n" +
 		"\n" +
@@ -202,19 +203,19 @@ func TestRunFormatsMessagesAdvancesCursorAndMarksHydratedRows(t *testing.T) {
 }
 
 func TestRecentContextPrecedesNewMessages(t *testing.T) {
-	db := contextTestDB(t, schemaWithoutFTS())
+	db := contextTestDB(t, writer.Schema)
 	const newTS = 1777623120
 	for i, msg := range []messageFixture{
 		{ID: "expired", Text: "outside the lookback", TS: newTS - recentContextSeconds - 1},
 		{ID: "boundary", Text: "at the lookback boundary", TS: newTS - recentContextSeconds},
-		{ID: "pot", SenderName: "Mia", Text: "Pot is at £350...", TS: 1777622340},
+		{ID: "pot", SenderName: "Sam", Text: "The example total is £350.", TS: 1777622340},
 		{ID: "excluded", SenderJID: "987:4@lid", Text: "excluded sender", TS: 1777623010},
 		{ID: "reaction", MessageType: "reaction", Text: "reaction content", TS: 1777623020},
 		{ID: "deleted", Text: "deleted content", FromMe: true, TS: 1777623030},
 		{ID: "empty", MessageType: "poll_vote", Text: " \n\t ", FromMe: true, TS: 1777623040},
-		{ID: "my-reply", SenderName: "Me", Text: "I'll send ours", FromMe: true, TS: 1777623060,
+		{ID: "my-reply", SenderName: "Me", Text: "I'll upload the sample", FromMe: true, TS: 1777623060,
 			MediaHydratedAt: 1777625900, MediaExtractedText: "old OCR"},
-		{ID: "paid", SenderName: "Alex", Text: "Paid for Sam ♥️", TS: newTS},
+		{ID: "paid", SenderName: "Example Sender", Text: "Receipt uploaded ♥️", TS: newTS},
 	} {
 		msg.SourcePK = int64(i + 1)
 		msg.ChatJID, msg.ChatLabel, msg.MsgID = "family@g.us", "Family Chat", msg.ID
@@ -224,7 +225,7 @@ func TestRecentContextPrecedesNewMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id, quote := range map[string]string{
-		"pot":  "  Who has\r\n\t the latest total?  ",
+		"pot":  "  Who has\r\n\t the sample total?  ",
 		"paid": "Payment link\u2028" + strings.Repeat("界", 200),
 	} {
 		raw, err := json.Marshal(writer.ProviderContext{QuotedText: quote, QuotedType: "text"})
@@ -252,10 +253,10 @@ func TestRecentContextPrecedesNewMessages(t *testing.T) {
 		"## Family Chat — jid: `family@g.us`  (1 messages)\n\n" +
 		"### Recent context (already seen, for thread continuity only)\n" +
 		"- [Fri 24 Apr 2026 08:12] [?] at the lookback boundary\n" +
-		"- [Fri 01 May 2026 07:59] [Mia] Pot is at £350... (replying to: \"Who has the latest total?\")\n" +
-		"- [Fri 01 May 2026 08:11] [Me] I'll send ours\n\n" +
+		"- [Fri 01 May 2026 07:59] [Sam] The example total is £350. (replying to: \"Who has the sample total?\")\n" +
+		"- [Fri 01 May 2026 08:11] [Me] I'll upload the sample\n\n" +
 		"### New messages\n" +
-		"- [Fri 01 May 2026 08:12] [Alex] Paid for Sam ♥️ (replying to: \"Payment link " + strings.Repeat("界", 186) + "…\")\n\n"
+		"- [Fri 01 May 2026 08:12] [Example Sender] Receipt uploaded ♥️ (replying to: \"Payment link " + strings.Repeat("界", 186) + "…\")\n\n"
 	if got != want {
 		t.Fatalf("stdout mismatch\nwant:\n%s\ngot:\n%s", want, got)
 	}
@@ -269,22 +270,130 @@ func TestRecentContextPrecedesNewMessages(t *testing.T) {
 }
 
 func TestNoUnseenMessagesProducesNoOutput(t *testing.T) {
-	db := contextTestDB(t, schemaWithoutFTS())
+	db := contextTestDB(t, writer.Schema)
 	insertMessage(t, db, messageFixture{ID: "history", SourcePK: 1, ChatJID: "family@g.us", ChatLabel: "Family Chat",
 		MsgID: "history", TS: 1777622340, Text: "Prior conversation"})
 	insertMessage(t, db, messageFixture{ID: "reaction", SourcePK: 2, ChatJID: "family@g.us", ChatLabel: "Family Chat",
 		MsgID: "reaction", TS: 1777623120, MessageType: "reaction"})
-	var out bytes.Buffer
-	if err := runWithDB(context.Background(), db, contextTestOptions(t, &out)); err != nil {
+	for _, format := range []string{"", "markdown", "json"} {
+		t.Run(format, func(t *testing.T) {
+			var out bytes.Buffer
+			opts := contextTestOptions(t, &out)
+			opts.Format = format
+			if err := runWithDB(context.Background(), db, opts); err != nil {
+				t.Fatal(err)
+			}
+			want := ""
+			if format == "json" {
+				want = "{\"cutoff\":1777622400,\"count\":0,\"chats\":[]}\n"
+			}
+			if out.String() != want {
+				t.Fatalf("stdout = %q, want %q", out.String(), want)
+			}
+		})
+	}
+}
+
+func TestRunJSONIncludesRecentContextQuotesAndMedia(t *testing.T) {
+	local := time.Local
+	time.Local = time.FixedZone("fixture", 3600)
+	t.Cleanup(func() { time.Local = local })
+
+	const jid = "120363000000000001@g.us"
+	const label = "Example Chat"
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fixture#1?.db")
+	w, err := writer.New(dbPath, filepath.Join(dir, "media"))
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", sqlite.FileDSN(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	insertGroup(t, db, jid, label)
+	insertMessage(t, db, messageFixture{
+		ID: "history", SourcePK: 1, ChatJID: jid, ChatLabel: label, MsgID: "history",
+		TS: 1777622340, FromMe: true, SenderName: "Sam", Text: "Example response",
+	})
+	insertMessage(t, db, messageFixture{
+		ID: "new", SourcePK: 2, ChatJID: jid, ChatLabel: label, MsgID: "new",
+		TS: 1777623120, Text: "Example caption\nSecond line", MessageType: "document",
+		MediaTitle: "fixture.pdf", MediaExtractedText: "Page 1\nPage 2", MediaHydratedAt: 1777623500,
+	})
+	if _, err := db.Exec("update whatsapp_messages set provider_context=? where id=?",
+		`{"quotedText":"  First\r\n\t question?  "}`, "history"); err != nil {
+		t.Fatal(err)
+	}
+	longQuote := strings.Repeat("界", quotedSnippetChars+1)
+	rawQuote, err := json.Marshal(writer.ProviderContext{QuotedText: "  Example\tquote " + longQuote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update whatsapp_messages set provider_context=?, media_type='document',
+		media_local_path='media/fixture.pdf', media_hydration_status='ok' where id='new'`, string(rawQuote)); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	opts := contextTestOptions(t, &out)
+	opts.DBPath = dbPath
+	opts.ConfigPath = writeConfig(t, `{"enabled":true,"groups":[{"jid":"120363000000000001@g.us","tenants":["family-school"]}]}`)
+	opts.Tenant = "family-school"
+	opts.Format = "json"
+	if err := Run(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+
+	var want bytes.Buffer
+	err = json.Compact(&want, []byte(`{
+		"cutoff":1777622400,"count":1,"chats":[{
+			"chatJid":"120363000000000001@g.us","chatLabel":"Example Chat","recentContext":[{
+				"id":"history","chatJid":"120363000000000001@g.us","chatLabel":"Example Chat",
+				"localTime":"2026-05-01 08:59:00","ts":1777622340,"senderName":"Sam",
+				"fromMe":true,"text":"Example response","quotedText":"First question?",
+				"mediaType":"","mediaTitle":"","mediaLocalPath":"","mediaExtractedText":"","mediaHydrationStatus":""
+			}],"messages":[{
+				"id":"new","chatJid":"120363000000000001@g.us","chatLabel":"Example Chat",
+				"localTime":"2026-05-01 09:12:00","ts":1777623120,"senderName":"",
+				"fromMe":false,"text":"Example caption\nSecond line","quotedText":"Example quote `+longQuote+`",
+				"mediaType":"document","mediaTitle":"fixture.pdf","mediaLocalPath":"media/fixture.pdf",
+				"mediaExtractedText":"Page 1\nPage 2","mediaHydrationStatus":"ok"
+			}]
+		}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.WriteByte('\n')
+	if out.String() != want.String() {
+		t.Fatalf("stdout mismatch\nwant: %s\ngot: %s", want.String(), out.String())
+	}
+}
+
+func TestRunRejectsInvalidFormat(t *testing.T) {
+	var out bytes.Buffer
+	opts := contextTestOptions(t, &out)
+	opts.DBPath = filepath.Join(t.TempDir(), "must-not-create.db")
+	opts.Format = "yaml"
+	err := Run(context.Background(), opts)
+	if err == nil || !strings.Contains(err.Error(), `invalid --format "yaml"; expected markdown or json`) {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if out.Len() != 0 {
-		t.Fatalf("expected empty stdout, got %q", out.String())
+		t.Fatalf("unexpected stdout: %q", out.String())
+	}
+	if _, err := os.Stat(opts.DBPath); !os.IsNotExist(err) {
+		t.Fatalf("invalid format should leave the database unopened: %v", err)
 	}
 }
 
 func TestRecentContextLimitOnLegacySchema(t *testing.T) {
-	schema := strings.Replace(schemaWithoutFTS(), "  provider_context text,\n", "", 1)
+	schema := strings.Replace(writer.Schema, "  provider_context text,\n", "", 1)
 	db := contextTestDB(t, schema)
 	for i := range 10 {
 		id := fmt.Sprintf("history-%02d", i)
@@ -316,7 +425,7 @@ func TestRecentContextLimitOnLegacySchema(t *testing.T) {
 
 func contextTestDB(t *testing.T, schema string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite3", ":memory:")
+	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,14 +474,6 @@ func writeConfig(t *testing.T, body string) string {
 		t.Fatal(err)
 	}
 	return path
-}
-
-// schemaWithoutFTS strips the FTS5 virtual table because some go-sqlite3 builds
-// are compiled without FTS5 support; the unseen logic does not query the FTS table.
-func schemaWithoutFTS() string {
-	return strings.ReplaceAll(writer.Schema, `create virtual table if not exists whatsapp_messages_fts
-using fts5(id unindexed, text, chat_label, sender_name, media_title);
-`, "")
 }
 
 func insertGroup(t *testing.T, db *sql.DB, jid, label string) {

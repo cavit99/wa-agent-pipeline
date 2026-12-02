@@ -16,9 +16,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	_ "github.com/mattn/go-sqlite3"
 	"go.mau.fi/whatsmeow/types"
+	_ "modernc.org/sqlite"
 
+	"openclaw/whatsapp-daemon/internal/sqlite"
 	"openclaw/whatsapp-daemon/internal/writer"
 )
 
@@ -38,6 +39,7 @@ type Options struct {
 	ConfigPath string
 	Tenant     string
 	StatePath  string
+	Format     string
 	SinceHours *float64
 	NoAdvance  bool
 	Now        func() time.Time
@@ -57,6 +59,7 @@ type messageRow struct {
 	SenderJID            sql.NullString
 	SenderName           sql.NullString
 	TS                   int64
+	FromMe               bool
 	MessageType          sql.NullString
 	MediaType            sql.NullString
 	MediaTitle           sql.NullString
@@ -70,7 +73,6 @@ type messageRow struct {
 	MediaSurfacedAt      sql.NullInt64
 	ProviderContext      sql.NullString
 	Text                 string
-	Display              string
 	NeedsSurfaceMark     bool
 }
 
@@ -165,18 +167,22 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.DBPath == "" {
 		return fmt.Errorf("missing db path")
 	}
-	db, err := sql.Open("sqlite3", opts.DBPath)
+	dsn := sqlite.FileDSN(opts.DBPath)
+	if opts.NoAdvance {
+		dsn += "&mode=ro"
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	if _, err := db.ExecContext(ctx, "pragma busy_timeout = 5000"); err != nil {
-		return err
-	}
 	return runWithDB(ctx, db, opts)
 }
 
 func runWithDB(ctx context.Context, db *sql.DB, opts Options) error {
+	if opts.Format != "" && opts.Format != "markdown" && opts.Format != "json" {
+		return fmt.Errorf("invalid --format %q; expected markdown or json", opts.Format)
+	}
 	if opts.Tenant == "" {
 		return fmt.Errorf("unseen requires --tenant <name>")
 	}
@@ -232,7 +238,6 @@ func runWithDB(ctx context.Context, db *sql.DB, opts Options) error {
 		if row.NeedsSurfaceMark {
 			surfaceIDs = append(surfaceIDs, row.ID)
 		}
-		row.Display = displayFor(row)
 		count++
 		chat := byChat[row.ChatJID]
 		if chat == nil {
@@ -251,7 +256,20 @@ func runWithDB(ctx context.Context, db *sql.DB, opts Options) error {
 			return err
 		}
 	}
-	writeOutput(out, cutoff, count, chats)
+	sort.Slice(chats, func(i, j int) bool {
+		a, b := chats[i].unseen[0], chats[j].unseen[0]
+		if a.ChatLabel == b.ChatLabel {
+			return a.ChatJID < b.ChatJID
+		}
+		return a.ChatLabel < b.ChatLabel
+	})
+	if opts.Format == "json" {
+		if err := writeJSON(out, cutoff, count, chats); err != nil {
+			return err
+		}
+	} else {
+		writeMarkdown(out, cutoff, count, chats)
+	}
 	if opts.NoAdvance {
 		return nil
 	}
@@ -392,7 +410,6 @@ func fetchRecentContext(ctx context.Context, db *sql.DB, projection string, firs
 		if !includeMessage(row, excludedSenders) || (strings.TrimSpace(row.Text) == "" && !hasMedia(row)) {
 			continue
 		}
-		row.Display = displayFor(row)
 		recent = append(recent, row)
 		if len(recent) == recentContextLimit {
 			break
@@ -407,7 +424,7 @@ func messageProjection(ctx context.Context, db *sql.DB) (string, error) {
 	err := db.QueryRowContext(ctx, `select exists (
 		select 1 from pragma_table_info('whatsapp_messages') where name = 'provider_context'
 	)`).Scan(&hasProviderContext)
-	const columns = `select id, chat_jid, chat_label, sender_jid, sender_name, ts, message_type,
+	const columns = `select id, chat_jid, chat_label, sender_jid, sender_name, ts, from_me, message_type,
 		media_type, media_title, media_path, media_local_path,
 		media_size, media_extracted_text, media_extracted_by,
 		media_hydrated_at, media_hydration_status, media_surfaced_at, coalesce(text,'')`
@@ -428,7 +445,7 @@ func fetchRows(ctx context.Context, db *sql.DB, projection, clause string, args 
 		for sqlRows.Next() {
 			var row messageRow
 			if err := sqlRows.Scan(
-				&row.ID, &row.ChatJID, &row.ChatLabel, &row.SenderJID, &row.SenderName, &row.TS, &row.MessageType,
+				&row.ID, &row.ChatJID, &row.ChatLabel, &row.SenderJID, &row.SenderName, &row.TS, &row.FromMe, &row.MessageType,
 				&row.MediaType, &row.MediaTitle, &row.MediaPath, &row.MediaLocalPath,
 				&row.MediaSize, &row.MediaExtractedText, &row.MediaExtractedBy,
 				&row.MediaHydratedAt, &row.MediaHydrationStatus, &row.MediaSurfacedAt,
@@ -534,17 +551,10 @@ type chatMessages struct {
 	recent []messageRow
 }
 
-func writeOutput(out io.Writer, cutoff int64, count int, chats []*chatMessages) {
+func writeMarkdown(out io.Writer, cutoff int64, count int, chats []*chatMessages) {
 	if count == 0 {
 		return
 	}
-	sort.Slice(chats, func(i, j int) bool {
-		a, b := chats[i].unseen[0], chats[j].unseen[0]
-		if a.ChatLabel == b.ChatLabel {
-			return a.ChatJID < b.ChatJID
-		}
-		return a.ChatLabel < b.ChatLabel
-	})
 	fmt.Fprintf(out, "# Unseen parent-group messages since %s\n", time.Unix(cutoff, 0).UTC().Format("2006-01-02 15:04 UTC"))
 	fmt.Fprintf(out, "# %d messages across %d group(s)\n", count, len(chats))
 	fmt.Fprintln(out)
@@ -564,7 +574,7 @@ func writeOutput(out io.Writer, cutoff int64, count int, chats []*chatMessages) 
 
 func writeMessages(out io.Writer, messages []messageRow) {
 	for _, msg := range messages {
-		display := strings.ReplaceAll(msg.Display, "\n", " / ")
+		display := strings.ReplaceAll(displayFor(msg), "\n", " / ")
 		display = strings.ReplaceAll(display, "\r", " ")
 		sender := nullString(msg.SenderName)
 		if sender == "" {
@@ -576,11 +586,7 @@ func writeMessages(out io.Writer, messages []messageRow) {
 }
 
 func replySnippet(raw sql.NullString) string {
-	var provider writer.ProviderContext
-	if !raw.Valid || json.Unmarshal([]byte(raw.String), &provider) != nil {
-		return ""
-	}
-	quote := strings.Join(strings.Fields(provider.QuotedText), " ")
+	quote := quotedText(raw)
 	if quote == "" {
 		return ""
 	}
@@ -588,6 +594,69 @@ func replySnippet(raw sql.NullString) string {
 		quote = string(runes[:quotedSnippetChars-1]) + "…"
 	}
 	return " (replying to: " + strconv.Quote(quote) + ")"
+}
+
+func quotedText(raw sql.NullString) string {
+	var provider writer.ProviderContext
+	if !raw.Valid || json.Unmarshal([]byte(raw.String), &provider) != nil {
+		return ""
+	}
+	return strings.Join(strings.Fields(provider.QuotedText), " ")
+}
+
+type jsonMessage struct {
+	ID                   string `json:"id"`
+	ChatJID              string `json:"chatJid"`
+	ChatLabel            string `json:"chatLabel"`
+	LocalTime            string `json:"localTime"`
+	TS                   int64  `json:"ts"`
+	SenderName           string `json:"senderName"`
+	FromMe               bool   `json:"fromMe"`
+	Text                 string `json:"text"`
+	QuotedText           string `json:"quotedText"`
+	MediaType            string `json:"mediaType"`
+	MediaTitle           string `json:"mediaTitle"`
+	MediaLocalPath       string `json:"mediaLocalPath"`
+	MediaExtractedText   string `json:"mediaExtractedText"`
+	MediaHydrationStatus string `json:"mediaHydrationStatus"`
+}
+
+func jsonMessages(rows []messageRow) []jsonMessage {
+	messages := make([]jsonMessage, 0, len(rows))
+	for _, row := range rows {
+		messages = append(messages, jsonMessage{
+			ID: row.ID, ChatJID: row.ChatJID, ChatLabel: row.ChatLabel,
+			LocalTime: time.Unix(row.TS, 0).Local().Format(time.DateTime), TS: row.TS,
+			SenderName: nullString(row.SenderName), FromMe: row.FromMe, Text: row.Text,
+			QuotedText: quotedText(row.ProviderContext),
+			MediaType:  nullString(row.MediaType), MediaTitle: nullString(row.MediaTitle),
+			MediaLocalPath: nullString(row.MediaLocalPath), MediaExtractedText: nullString(row.MediaExtractedText),
+			MediaHydrationStatus: nullString(row.MediaHydrationStatus),
+		})
+	}
+	return messages
+}
+
+func writeJSON(out io.Writer, cutoff int64, count int, chats []*chatMessages) error {
+	type jsonChat struct {
+		ChatJID       string        `json:"chatJid"`
+		ChatLabel     string        `json:"chatLabel"`
+		RecentContext []jsonMessage `json:"recentContext"`
+		Messages      []jsonMessage `json:"messages"`
+	}
+	response := struct {
+		Cutoff int64      `json:"cutoff"`
+		Count  int        `json:"count"`
+		Chats  []jsonChat `json:"chats"`
+	}{Cutoff: cutoff, Count: count, Chats: make([]jsonChat, 0, len(chats))}
+	for _, chat := range chats {
+		first := chat.unseen[0]
+		response.Chats = append(response.Chats, jsonChat{
+			ChatJID: first.ChatJID, ChatLabel: first.ChatLabel,
+			RecentContext: jsonMessages(chat.recent), Messages: jsonMessages(chat.unseen),
+		})
+	}
+	return json.NewEncoder(out).Encode(response)
 }
 
 func latestOKIngestFinishedAt(ctx context.Context, db *sql.DB) (int64, bool, error) {

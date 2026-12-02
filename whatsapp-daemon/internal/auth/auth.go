@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	waE2E "go.mau.fi/whatsmeow/proto/waE2E"
@@ -28,6 +27,7 @@ import (
 	"openclaw/whatsapp-daemon/internal/config"
 	"openclaw/whatsapp-daemon/internal/health"
 	"openclaw/whatsapp-daemon/internal/listener"
+	"openclaw/whatsapp-daemon/internal/sqlite"
 	"openclaw/whatsapp-daemon/internal/writer"
 )
 
@@ -319,7 +319,7 @@ func openClient(ctx context.Context, opts Options) (*clientBundle, error) {
 	if err := os.MkdirAll(filepath.Dir(authDB), 0o700); err != nil {
 		return nil, err
 	}
-	container, err := sqlstore.New(ctx, "sqlite3", sqliteDSN(authDB), whatsmeowLogger{base: opts.Log, module: "whatsmeow"})
+	container, err := sqlstore.New(ctx, "sqlite", sqlite.FileDSN(authDB), whatsmeowLogger{base: opts.Log, module: "whatsmeow"})
 	if err != nil {
 		return nil, err
 	}
@@ -341,10 +341,6 @@ func openClient(ctx context.Context, opts Options) (*clientBundle, error) {
 		client.PrePairCallback = func(jid types.JID, _, _ string) bool { return matchesAccount(&jid, opts.Account) }
 	}
 	return &clientBundle{Client: client, Container: container}, nil
-}
-
-func sqliteDSN(path string) string {
-	return "file:" + path + "?_foreign_keys=on&_busy_timeout=5000"
 }
 
 func handleConnectionEvent(opts Options, raw any, connected chan<- struct{}, fatal chan<- error) bool {

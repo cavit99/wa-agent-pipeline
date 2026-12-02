@@ -33,28 +33,28 @@ text/files, reactions, contacts, groups, presence — use `wacli`.
 
 This repo is narrower: an allowlisted ingest daemon for LLM agents.
 It skips the interactive CLI surface and instead adds default-deny
-chat allowlisting, per-tenant read cursors, a shared Unix-socket
-daemon for backfill, and a stdout-markdown + SQL writeback contract
-for downstream agents. No `wacli` code is vendored.
+chat allowlisting, per-tenant read cursors, and a Unix socket for backfill and
+change notifications. Agents consume Markdown or JSON and can write back media
+summaries in SQLite.
 
 ## Quickstart
 
-Prerequisites: Go 1.26+, a CGO toolchain, and SQLite headers — on macOS
-that's `xcode-select --install`; on Debian/Ubuntu, `build-essential` and
-`libsqlite3-dev`. The daemon binary owns both ingest and read-side tooling;
-only the example launchd deployment in
-[HOWTO-DEPLOY.md](whatsapp-daemon/HOWTO-DEPLOY.md) is macOS-specific.
+Building requires Go 1.26+. The daemon uses pure-Go `modernc.org/sqlite` for
+the message and auth stores, with FTS5 built in. CGO, a C toolchain, and
+SQLite headers are unnecessary. The deployment guide includes a macOS launchd
+example. [HOWTO-DEPLOY.md](whatsapp-daemon/HOWTO-DEPLOY.md)
 
 Defaults assume the repo lives at `~/wa-agent-pipeline`; set
 `WA_AGENT_PIPELINE_HOME=/path/to/clone` if you put it elsewhere.
+Set `WA_AGENT_PIPELINE_REPO_URL` to your clone URL.
 
 ```sh
-git clone https://github.com/cavit99/wa-agent-pipeline ~/wa-agent-pipeline
+git clone "$WA_AGENT_PIPELINE_REPO_URL" ~/wa-agent-pipeline
 cd ~/wa-agent-pipeline
 cp config/whatsapp_groups.example.json config/whatsapp_groups.json
 # edit config/whatsapp_groups.json: replace the fixture JID with your real
 # group JID(s), then flip "enabled" to true
-cd whatsapp-daemon && go build -o bin/whatsapp-daemon ./cmd/whatsapp-daemon
+cd whatsapp-daemon && CGO_ENABLED=0 go build -o bin/whatsapp-daemon ./cmd/whatsapp-daemon
 ./bin/whatsapp-daemon pair && ./bin/whatsapp-daemon serve
 ```
 
@@ -100,10 +100,11 @@ pipeline does no local extraction.
    + `media_hydrated_at`. `copy_media` defaults to `false`, so groups
    that only need text + metadata don't pay the bandwidth.
 3. **Unseen** — `whatsapp-daemon/bin/whatsapp-daemon unseen --tenant <name>`.
-   Prints markdown to stdout for messages since the per-tenant cursor at
-   `state/whatsapp_seen_ts.<name>`. Hydrated media without a cached
-   interpretation gets a `→ file: <path>` line; already-interpreted media
-   gets `→ extracted (<source>): <snippet>`. Cursor advancement remains
+   Prints Markdown by default and accepts `--format json` for structured output.
+   Both use the per-tenant cursor at `state/whatsapp_seen_ts.<name>`. In Markdown,
+   hydrated media without a cached interpretation gets a `→ file: <path>`
+   line. Already-interpreted media gets `→ extracted (<source>): <snippet>`.
+   Cursor advancement remains
    gated by successful daemon ingest run rows in `whatsapp_ingest_runs`.
 4. **Agent** — typically fired by cron on whatever cadence makes sense
    for your use case. For action-relevant `→ file:` lines, opens with
@@ -144,12 +145,15 @@ agent prompt:
 timeout 120 "${WA_AGENT_PIPELINE_HOME:-$HOME/wa-agent-pipeline}/whatsapp-daemon/bin/whatsapp-daemon" unseen --tenant family
 ```
 
-The command prints markdown grouped by chat. Media rows have two important
-optional suffixes:
+Markdown groups messages by chat and uses UTC timestamps. A
+`### Recent context` section, when present, shows up to eight earlier
+messages from the preceding seven days before `### New messages`. Replies
+with recorded quotes include an inline `(replying to: "...")` snippet.
+Markdown emits no stdout when there are zero unseen messages.
 
 ```text
-- [Fri 01 May 2026 08:12] [Alex] [document: agenda.pdf] → file: /path/to/wa-agent-pipeline/media-cache/123@g.us/abc.pdf (id: 9f3...; open with `read` if action-relevant)
-- [Fri 01 May 2026 08:20] [Sam] [image] → extracted (default): schedule photo; meeting moved to Thursday
+- [Fri 01 May 2026 08:12] [Sam] The example agenda is ready. (replying to: "Is the draft ready?")
+- [Fri 01 May 2026 08:20] [Sam] [document: agenda.pdf] → file: /path/to/wa-agent-pipeline/media-cache/120363000000000001@g.us/fixture.pdf (id: fixture-doc; open with `read` if action-relevant)
 ```
 
 `→ file: <path>` means the daemon has hydrated the image/document/video/audio
@@ -174,6 +178,26 @@ Future ticks then show the cached `→ extracted (...)` text instead of asking
 the agent to reopen the same file. `whatsapp-daemon cron-check` is a thin
 orchestrator wrapper; runtimes can also call `whatsapp-daemon unseen`
 directly.
+
+For structured consumers, run `whatsapp-daemon unseen --tenant family --format json`.
+Each successful invocation prints one JSON object with the Unix-second
+`cutoff`, unseen message `count`, and `chats`. Each chat contains
+`chatJid`, `chatLabel`, `recentContext`, and `messages`. Message objects
+include the original text, cleaned `quotedText`, `fromMe`, local and Unix
+timestamps, and media fields. If the count is zero, `chats` is an empty array.
+Add `--no-advance` to leave the tenant cursor and media markers untouched.
+
+### Event-driven integrations
+
+`whatsapp-daemon watch --tenant <name> [--debounce 180s] [--max-wait 600s]`
+subscribes to `watch_tenant` on the daemon's Unix control socket. It prints a
+JSON line with `event: "batch"` after the quiet window or when the maximum time
+from the first change expires. Use it as the command for an OpenClaw
+`schedule.kind: "stream"` job and run `unseen` for the same tenant to read
+messages when the job fires. For a chat whose allowlist includes the
+`family-school` tenant, socket clients can send
+`{"op":"watch_tenant","tenant":"family-school"}` followed by a newline to
+receive `ready` and `changed` events directly.
 
 ## Tenants
 
@@ -218,7 +242,7 @@ Each downstream agent's cron should call this pipeline with its own
 - `whatsapp-daemon/daemon.log` — daemon health and connection logs.
 - `whatsapp-daemon/health.json` — status snapshot (`connected`,
   `last_message_at`, `queue_depth`, `media_failures_5m`, `ipc_listening`).
-- `whatsapp-daemon/control.sock` — Unix socket for backfill IPC, mode 0600.
+- `whatsapp-daemon/control.sock` — Unix socket for backfill and change notifications, mode 0600.
 
 ## Cron entry point
 
@@ -237,7 +261,7 @@ The daemon stands on:
   — does the heavy lifting: pairing, multi-device protocol, peer-to-peer
   encryption, history-sync request building, media download. Without it
   none of this is possible.
-- [mattn/go-sqlite3](https://github.com/mattn/go-sqlite3) (MIT) — SQLite
+- [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) — pure-Go SQLite
   driver used for the message store and whatsmeow's auth store.
 - [mdp/qrterminal](https://github.com/mdp/qrterminal) (MIT) — renders
   the linked-device QR code in the terminal during pairing.

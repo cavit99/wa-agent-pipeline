@@ -10,21 +10,23 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"openclaw/whatsapp-daemon/internal/writer"
 )
 
 func TestSenderExclusionsPrecedeOutputAndMediaMarking(t *testing.T) {
-	db, err := sql.Open("sqlite3", ":memory:")
+	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(schemaWithoutFTS()); err != nil {
+	if _, err := db.Exec(writer.Schema); err != nil {
 		t.Fatal(err)
 	}
 	config := writeConfig(t, `{"enabled":true,"groups":[
-		{"jid":"reception@g.us","tenants":["family","family-school"],"excluded_senders":["44123@s.whatsapp.net","987@lid"]},
-		{"jid":"year2@g.us","tenants":["family","family-school"],"excluded_senders":["44123@s.whatsapp.net","987@lid"]},
-		{"jid":"year5@g.us","tenants":["family","family-school"],"excluded_senders":["44123@s.whatsapp.net","987@lid"]},
+		{"jid":"reception@g.us","tenants":["family","family-school"],"excluded_senders":["447700900100@s.whatsapp.net","987@lid"]},
+		{"jid":"year2@g.us","tenants":["family","family-school"],"excluded_senders":["447700900100@s.whatsapp.net","987@lid"]},
+		{"jid":"year5@g.us","tenants":["family","family-school"],"excluded_senders":["447700900100@s.whatsapp.net","987@lid"]},
 		{"jid":"other@g.us","tenants":["family"]},
 		{"jid":"main@g.us","tenants":["main"]}
 	]}`)
@@ -32,7 +34,7 @@ func TestSenderExclusionsPrecedeOutputAndMediaMarking(t *testing.T) {
 	for _, chat := range []string{"reception", "year2", "year5", "other", "main"} {
 		jid := chat + "@g.us"
 		insertGroup(t, db, jid, chat)
-		for i, sender := range []string{"44123@s.whatsapp.net", "987@lid", "44123:4@s.whatsapp.net", "987:7@lid", "44555@s.whatsapp.net", ""} {
+		for i, sender := range []string{"447700900100@s.whatsapp.net", "987@lid", "447700900100:4@s.whatsapp.net", "987:7@lid", "447700900101@s.whatsapp.net", ""} {
 			serial++
 			id := fmt.Sprintf("%s-%d", chat, i)
 			insertMessage(t, db, messageFixture{
@@ -105,7 +107,7 @@ func TestSenderExclusionsPrecedeOutputAndMediaMarking(t *testing.T) {
 }
 
 func TestMalformedSenderExclusionsFailBeforeCursorChanges(t *testing.T) {
-	for _, raw := range []string{`null`, `"44123@s.whatsapp.net"`, `[42]`, `[""]`, `["group@g.us"]`, `["44123"]`} {
+	for _, raw := range []string{`null`, `"447700900100@s.whatsapp.net"`, `[42]`, `[""]`, `["group@g.us"]`, `["447700900100"]`} {
 		t.Run(raw, func(t *testing.T) {
 			config := writeConfig(t, `{"enabled":true,"groups":[{"jid":"school@g.us","tenants":["family"],"excluded_senders":`+raw+`}]}`)
 			if _, err := TenantGroupJIDs(config, "family"); err == nil {

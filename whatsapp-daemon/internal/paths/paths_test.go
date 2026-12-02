@@ -7,8 +7,8 @@ import (
 
 func TestRootDefaultsToHomeWhatsappPipeline(t *testing.T) {
 	t.Setenv(EnvRoot, "")
-	got := Root("/Users/alice")
-	want := filepath.Join("/Users/alice", "wa-agent-pipeline")
+	got := Root("/home/fixture")
+	want := filepath.Join("/home/fixture", "wa-agent-pipeline")
 	if got != want {
 		t.Fatalf("Root() = %q, want %q", got, want)
 	}
@@ -16,15 +16,15 @@ func TestRootDefaultsToHomeWhatsappPipeline(t *testing.T) {
 
 func TestRootUsesEnvOverride(t *testing.T) {
 	t.Setenv(EnvRoot, "/opt/wa-agent-pipeline")
-	if got := Root("/Users/alice"); got != "/opt/wa-agent-pipeline" {
+	if got := Root("/home/fixture"); got != "/opt/wa-agent-pipeline" {
 		t.Fatalf("Root() = %q", got)
 	}
 }
 
 func TestRootExpandsTildeOverride(t *testing.T) {
 	t.Setenv(EnvRoot, "~/wa-agent-pipeline")
-	got := Root("/Users/alice")
-	want := filepath.Join("/Users/alice", "wa-agent-pipeline")
+	got := Root("/home/fixture")
+	want := filepath.Join("/home/fixture", "wa-agent-pipeline")
 	if got != want {
 		t.Fatalf("Root() = %q, want %q", got, want)
 	}

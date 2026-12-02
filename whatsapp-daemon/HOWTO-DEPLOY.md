@@ -12,7 +12,7 @@ export WA_AGENT_PIPELINE_HOME="${WA_AGENT_PIPELINE_HOME:-$HOME/wa-agent-pipeline
 Files it owns:
 - `$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/bin/whatsapp-daemon` — the binary
 - `$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/auth.db` — whatsmeow auth, created at first pair
-- `$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/control.sock` — backfill IPC socket
+- `$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/control.sock` — backfill and change-subscription Unix socket
 - `$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/daemon.log` — connection / error log
 - `$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/health.json` — status snapshot
 - `$WA_AGENT_PIPELINE_HOME/db/wa_pipeline.db` — message store
@@ -20,13 +20,16 @@ Files it owns:
 
 ## 1. Build
 
+Build with Go 1.26 or later. The daemon uses pure-Go `modernc.org/sqlite` with
+built-in FTS5 for both stores. A C toolchain and SQLite headers are unnecessary.
+
 ```sh
 cd "$WA_AGENT_PIPELINE_HOME/whatsapp-daemon"
-go build -o bin/whatsapp-daemon ./cmd/whatsapp-daemon
+CGO_ENABLED=0 go build -o bin/whatsapp-daemon ./cmd/whatsapp-daemon
 ```
 
-`./bin/whatsapp-daemon help` prints `pair`, `serve`, `backfill`, `unseen`,
-and `cron-check`.
+`./bin/whatsapp-daemon help` lists the commands, including `pair`, `serve`,
+`backfill`, `unseen`, `cron-check`, and `watch`.
 
 ## 2. Pair
 
@@ -75,8 +78,8 @@ After about a minute:
 
 ```sh
 cat "$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/health.json"
-tail -f "$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/daemon.log"
-"$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/bin/whatsapp-daemon" unseen --tenant family --no-advance
+tail -n 50 "$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/daemon.log"
+"$WA_AGENT_PIPELINE_HOME/whatsapp-daemon/bin/whatsapp-daemon" unseen --tenant family --format json --no-advance
 ```
 
 Expect `connected: true`, `logged_in: true`, `ipc_listening: true`, and no
@@ -108,12 +111,31 @@ Returned messages go through the same allowlist, idempotent upsert, and atomic
 media write path as live ingestion. Old WhatsApp media URLs may already be
 expired; those rows are kept with `media_hydration_status='failed: expired'`.
 
-## Agent Cron
+## Reading unseen messages
+
+The examples below use `family-school`. Add it to `tenants` on an allowlisted
+chat, or substitute a tenant you already configured, such as `family` from
+the example allowlist.
+
+Use `unseen --tenant family-school` for Markdown. When older messages are
+available for a chat, `### Recent context` appears before `### New messages`.
+Replies with captured quotes show an inline `(replying to: "...")` snippet.
+Markdown stdout is empty when there are no unseen messages.
+
+Use `unseen --tenant family-school --format json` for one JSON object with
+`cutoff`, `count`, and `chats`. Each chat separates `recentContext` from
+`messages`. Message objects carry `fromMe`, cleaned `quotedText`, media
+metadata and extracted text, and both Unix seconds and a local
+`YYYY-MM-DD HH:MM:SS` timestamp. An empty result still has `"chats":[]`.
+Use `--no-advance` for verification reads that leave the cursor and media
+markers untouched.
+
+## Agent cron
 
 An OpenClaw cron prompt can use the wrapper directly:
 
 ```sh
-exec timeout=120 "${WA_AGENT_PIPELINE_HOME:-$HOME/wa-agent-pipeline}/whatsapp-daemon/bin/whatsapp-daemon" cron-check --tenant family
+"${WA_AGENT_PIPELINE_HOME:-$HOME/wa-agent-pipeline}/whatsapp-daemon/bin/whatsapp-daemon" cron-check --tenant family-school
 ```
 
 The agent should open action-relevant `→ file:` paths with its multimodal read
@@ -134,12 +156,45 @@ con.commit()
 PY
 ```
 
+## Event-driven jobs
+
+Run `whatsapp-daemon watch --tenant <name> [--debounce 180s] [--max-wait 600s]`
+against the running daemon. The CLI reconnects after a disconnect and emits
+newline-delimited JSON batches of changed chats. It emits after 180 seconds of
+quiet by default, or 600 seconds after the first change if updates continue.
+
+In OpenClaw, configure `schedule.kind: "stream"` with the watch command as
+argv. This example shows the `schedule` portion of the job:
+
+```json
+{
+  "kind": "stream",
+  "command": ["/path/to/wa-agent-pipeline/whatsapp-daemon/bin/whatsapp-daemon", "watch", "--tenant", "family-school"],
+  "mode": "match",
+  "match": "^\\{\"event\":\"batch\""
+}
+```
+
+Have the job run `unseen` for the same tenant when a batch arrives. Keep a
+periodic catch-up read if you need to cover changes during disconnects.
+
+Custom clients can connect to `whatsapp-daemon/control.sock` and send the
+following request with a trailing newline:
+
+```json
+{"op":"watch_tenant","tenant":"family-school"}
+```
+
+The socket replies with a `ready` event containing the tenant's chat JIDs, then
+`changed` events as newline-delimited JSON on the same connection. These
+events carry chat JIDs. Read message content through `unseen`.
+
 ## Maintenance
 
 Each chat can optionally set `excluded_senders` to an array of authenticated
 WhatsApp sender JIDs. `unseen` and `cron-check` omit those senders before emitting
 text or media references to an agent. List both the verified phone-number JID
-(`441234567890@s.whatsapp.net`) and LID (`123456789@lid`) when both are known;
+(`447700900100@s.whatsapp.net`) and LID (`100000000000001@lid`) when both are known;
 device-qualified forms are matched through the SDK's `ToNonAD` identity. Names,
 message wording and quotations are never used for matching. Invalid configured
 identities fail the read instead of silently removing the guard.

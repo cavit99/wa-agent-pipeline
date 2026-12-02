@@ -360,6 +360,7 @@ func runUnseenCommand(ctx context.Context, home string, args []string) (int, err
 	tenant := fs.String("tenant", "", "tenant scope for cursor + group filtering")
 	statePath := fs.String("state", "", "override cursor state path")
 	noAdvance := fs.Bool("no-advance", false, "don't write the new cutoff or surfaced-media markers")
+	format := fs.String("format", "markdown", "output format (markdown or json)")
 	var since optionalFloat
 	fs.Var(&since, "since-hours", "hours of history. Default: since last successful advance, with 30 min overlap. Pass 0 for full history")
 	if err := fs.Parse(args); err != nil {
@@ -371,6 +372,9 @@ func runUnseenCommand(ctx context.Context, home string, args []string) (int, err
 	if *tenant == "" {
 		return 1, fmt.Errorf("unseen requires --tenant <name>")
 	}
+	if *format == "" {
+		return 1, fmt.Errorf("invalid --format %q; expected markdown or json", *format)
+	}
 	state := *statePath
 	if state == "" {
 		state = unseen.DefaultStatePath(root, *tenant)
@@ -380,16 +384,20 @@ func runUnseenCommand(ctx context.Context, home string, args []string) (int, err
 		value := since.value
 		sinceHours = &value
 	}
-	return 0, unseen.Run(ctx, unseen.Options{
+	if err := unseen.Run(ctx, unseen.Options{
 		DBPath:     *dbPath,
 		ConfigPath: *cfgPath,
 		Tenant:     *tenant,
 		StatePath:  state,
+		Format:     *format,
 		SinceHours: sinceHours,
 		NoAdvance:  *noAdvance,
 		Stdout:     os.Stdout,
 		Stderr:     os.Stderr,
-	})
+	}); err != nil {
+		return 1, err
+	}
+	return 0, nil
 }
 
 func runCronCheckCommand(ctx context.Context, home string, args []string) (int, error) {

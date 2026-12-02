@@ -27,10 +27,30 @@ type historySyncStore struct {
 	events []writer.Event
 }
 
+func TestOpenClientInitializesSQLiteAuthStore(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "auth #1?.db")
+	bundle, err := openClient(ctx, Options{AuthDB: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = bundle.Container.Close() })
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	devices, err := bundle.Container.GetAllDevices(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(devices) != 0 || bundle.Client.Store.ID != nil {
+		t.Fatal("fresh auth database should have no linked device")
+	}
+}
+
 func TestProviderMentionsDoNotInheritQuotedMentions(t *testing.T) {
 	quoted := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("Quoted project details"), ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"999@s.whatsapp.net"}}}}
 	info := &waE2E.ContextInfo{StanzaID: proto.String("original"), Participant: proto.String("111@s.whatsapp.net"), QuotedMessage: quoted}
-	message := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("Merid 999, a plain reply"), ContextInfo: info}}
+	message := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String("Assistant 999, a plain reply"), ContextInfo: info}}
 	event, _ := normalizeMessage(&events.Message{Message: message})
 	if event.ProviderContext == nil || len(event.ProviderContext.MentionedJIDs) != 0 || event.ProviderContext.QuotedText != "Quoted project details" {
 		t.Fatalf("quote changed explicit mention facts: %#v", event.ProviderContext)
@@ -46,7 +66,7 @@ func TestNormalizePollCreationAndVote(t *testing.T) {
 	poll := &waE2E.PollCreationMessage{
 		Name: proto.String("Sunday match availability"),
 		Options: []*waE2E.PollCreationMessage_Option{
-			{OptionName: proto.String("Yes, 09:30 at Crystal Palace")},
+			{OptionName: proto.String("Yes, 09:30 at the practice court")},
 			{OptionName: proto.String("No")},
 		},
 	}
@@ -57,7 +77,7 @@ func TestNormalizePollCreationAndVote(t *testing.T) {
 	}
 	for _, message := range variants {
 		event, _ := normalizeMessage(&events.Message{Message: message})
-		if event.MessageType != "poll" || event.Text != "Poll: Sunday match availability\n- Yes, 09:30 at Crystal Palace\n- No" {
+		if event.MessageType != "poll" || event.Text != "Poll: Sunday match availability\n- Yes, 09:30 at the practice court\n- No" {
 			t.Fatalf("poll was not exposed as readable text: %#v", event)
 		}
 	}

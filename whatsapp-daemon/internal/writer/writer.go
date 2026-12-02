@@ -45,6 +45,17 @@ type Event struct {
 	// MediaRequest contains only the provider fields needed for durable hydration.
 	MediaRequest []byte `json:"-"`
 	MediaDigest  []byte `json:"-"`
+	// NoiseOnly preserves the provider's change signal through queued hydration.
+	NoiseOnly bool `json:"noiseOnly,omitempty"`
+}
+
+func IsNoiseMessageType(messageType string) bool {
+	switch strings.ToLower(messageType) {
+	case "reaction", "sticker", "system", "group_event", "type_46", "type_66", "ptt":
+		return true
+	default:
+		return false
+	}
 }
 
 // Provider facts from this message only. Quoted content is retained as received;

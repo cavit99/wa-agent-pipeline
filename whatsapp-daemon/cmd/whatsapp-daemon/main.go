@@ -23,6 +23,7 @@ import (
 	"openclaw/whatsapp-daemon/internal/listener"
 	"openclaw/whatsapp-daemon/internal/paths"
 	"openclaw/whatsapp-daemon/internal/unseen"
+	"openclaw/whatsapp-daemon/internal/watch"
 	"openclaw/whatsapp-daemon/internal/writer"
 )
 
@@ -46,7 +47,7 @@ func run() (int, error) {
 		return 0, nil
 	}
 	switch mode {
-	case "pair", "pair-serve", "managed-serve", "serve", "backfill", "unseen", "cron-check":
+	case "pair", "pair-serve", "managed-serve", "serve", "backfill", "unseen", "cron-check", "watch":
 	default:
 		return 1, fmt.Errorf("unknown mode %q; see help for available modes", mode)
 	}
@@ -64,6 +65,9 @@ func run() (int, error) {
 	}
 	if mode == "cron-check" {
 		return runCronCheckCommand(ctx, home, args)
+	}
+	if mode == "watch" {
+		return runWatchCommand(ctx, home, args)
 	}
 	return runDaemonMode(ctx, home, mode, args)
 }
@@ -159,7 +163,7 @@ func runDaemonMode(ctx context.Context, home, mode string, args []string) (int, 
 		return 1, err
 	}
 	changes := &control.Changes{}
-	h := &listener.Handler{Config: cfg, Store: store, Log: log, Status: status, OnCommitted: changes.Notify}
+	h := &listener.Handler{Config: cfg, Store: store, Log: log, Status: status, OnChange: changes.NotifyChange}
 	opts := auth.Options{AuthDB: *authDB, Config: cfg, Handler: h, Health: status, Log: log, Account: *account, PairOnStart: mode == "pair-serve"}
 
 	if mode == "serve" || mode == "pair-serve" || mode == "managed-serve" {
@@ -422,6 +426,34 @@ func runCronCheckCommand(ctx context.Context, home string, args []string) (int, 
 	return 0, nil
 }
 
+func runWatchCommand(ctx context.Context, home string, args []string) (int, error) {
+	fs := flag.NewFlagSet("whatsapp-daemon watch", flag.ContinueOnError)
+	fs.Usage = func() {
+		printUsage(fs.Output())
+		fmt.Fprintln(fs.Output(), "\nOptions for watch:")
+		fs.PrintDefaults()
+	}
+	tenant := fs.String("tenant", "", "required tenant scope for change subscriptions")
+	socket := fs.String("socket", control.DefaultSocketPath(home), "daemon control socket path")
+	debounce := fs.Duration("debounce", 180*time.Second, "quiet window before emitting a batch")
+	maxWait := fs.Duration("max-wait", 600*time.Second, "maximum time from first change to batch emission (at least debounce)")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0, nil
+		}
+		return 1, err
+	}
+	if fs.NArg() != 0 {
+		return 1, fmt.Errorf("watch takes flags only")
+	}
+	if err := watch.Run(ctx, watch.Options{
+		Tenant: *tenant, SocketPath: *socket, Debounce: *debounce, MaxWait: *maxWait, Out: os.Stdout,
+	}); err != nil {
+		return 1, err
+	}
+	return 0, nil
+}
+
 type optionalFloat struct {
 	set   bool
 	value float64
@@ -445,7 +477,7 @@ func (f *optionalFloat) String() string {
 }
 
 func printUsage(out io.Writer) {
-	fmt.Fprintln(out, "Usage: whatsapp-daemon <pair|pair-serve|managed-serve|serve|backfill|unseen|cron-check> [options]")
+	fmt.Fprintln(out, "Usage: whatsapp-daemon <pair|pair-serve|managed-serve|serve|backfill|unseen|cron-check|watch> [options]")
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "Subcommands:")
 	fmt.Fprintln(out, "  pair        create or reuse whatsapp-daemon/auth.db and print a WhatsApp QR code when pairing is needed")
@@ -455,4 +487,5 @@ func printUsage(out io.Writer) {
 	fmt.Fprintln(out, "  backfill    ask the running serve daemon to request ON_DEMAND history sync over control.sock")
 	fmt.Fprintln(out, "  unseen      print unseen parent-group messages for a tenant")
 	fmt.Fprintln(out, "  cron-check  cron wrapper around unseen; exits 3 on internal error")
+	fmt.Fprintln(out, "  watch       stream debounced tenant change batches as JSON lines over control.sock")
 }

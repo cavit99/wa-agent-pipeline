@@ -732,6 +732,9 @@ func normalizeMessage(evt *events.Message) (writer.Event, whatsmeow.Downloadable
 		ev.MessageType = fallbackMessageType(info.Type)
 		return ev, nil
 	}
+	// The stored types also serve Intake. Keep their existing representation
+	// when a provider reaction has no wire type or a voice note is stored as audio.
+	ev.NoiseOnly = msg.GetReactionMessage() != nil || msg.GetEncReactionMessage() != nil || msg.GetAudioMessage().GetPTT()
 	ev.ProviderContext = providerContext(msg)
 	ev.ProviderContext.SenderJIDs = []string{info.Sender.String()}
 	if !info.SenderAlt.IsEmpty() {

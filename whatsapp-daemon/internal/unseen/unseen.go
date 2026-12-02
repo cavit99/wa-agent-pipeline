@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,21 +18,20 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 	"go.mau.fi/whatsmeow/types"
+
+	"openclaw/whatsapp-daemon/internal/writer"
 )
 
 const (
 	DefaultOverlap       int64 = 1800
 	IngestMargin         int64 = 60
 	HydratedSnippetChars       = 600
+	quotedSnippetChars         = 200
+	recentContextLimit         = 8
+	recentContextSeconds       = 7 * 86400
 )
 
-var (
-	skipTypes = map[string]bool{
-		"reaction": true, "sticker": true, "system": true, "group_event": true,
-		"type_46": true, "type_66": true, "ptt": true,
-	}
-	mediaTypes = map[string]bool{"image": true, "document": true, "video": true, "audio": true}
-)
+var mediaTypes = map[string]bool{"image": true, "document": true, "video": true, "audio": true}
 
 type Options struct {
 	DBPath     string
@@ -66,6 +68,7 @@ type messageRow struct {
 	MediaHydratedAt      sql.NullInt64
 	MediaHydrationStatus sql.NullString
 	MediaSurfacedAt      sql.NullInt64
+	ProviderContext      sql.NullString
 	Text                 string
 	Display              string
 	NeedsSurfaceMark     bool
@@ -90,6 +93,17 @@ func TenantGroupJIDs(configPath, tenant string) ([]string, error) {
 type tenantGroup struct {
 	jid             string
 	excludedSenders map[string]bool
+}
+
+func includeMessage(row messageRow, excludedSenders map[string]bool) bool {
+	if writer.IsNoiseMessageType(nullString(row.MessageType)) {
+		return false
+	}
+	if len(excludedSenders) == 0 {
+		return true
+	}
+	identity, err := senderIdentity(nullString(row.SenderJID))
+	return err != nil || !excludedSenders[identity]
 }
 
 func tenantGroups(configPath, tenant string) ([]tenantGroup, error) {
@@ -199,28 +213,45 @@ func runWithDB(ctx context.Context, db *sql.DB, opts Options) error {
 	if err != nil {
 		return err
 	}
-	rows, err := fetchRows(ctx, db, allowedJIDs, cutoff)
+	projection, err := messageProjection(ctx, db)
 	if err != nil {
 		return err
 	}
-	msgs := make([]messageRow, 0, len(rows))
-	for _, row := range rows {
-		if senders := exclusions[row.ChatJID]; len(senders) > 0 {
-			identity, err := senderIdentity(nullString(row.SenderJID))
-			if err == nil && senders[identity] {
-				continue
-			}
+	var count int
+	var surfaceIDs []string
+	byChat := make(map[string]*chatMessages)
+	var chats []*chatMessages
+	for row, err := range fetchUnseen(ctx, db, projection, allowedJIDs, cutoff) {
+		if err != nil {
+			return err
 		}
-		mtype := strings.ToLower(nullString(row.MessageType))
-		if skipTypes[mtype] {
+		if !includeMessage(row, exclusions[row.ChatJID]) {
 			continue
 		}
+		row.NeedsSurfaceMark = nullInt(row.MediaHydratedAt) != 0 && !row.MediaSurfacedAt.Valid
+		if row.NeedsSurfaceMark {
+			surfaceIDs = append(surfaceIDs, row.ID)
+		}
 		row.Display = displayFor(row)
-		hydratedAt := nullInt(row.MediaHydratedAt)
-		row.NeedsSurfaceMark = hydratedAt != 0 && !row.MediaSurfacedAt.Valid
-		msgs = append(msgs, row)
+		count++
+		chat := byChat[row.ChatJID]
+		if chat == nil {
+			chat = &chatMessages{}
+			byChat[row.ChatJID] = chat
+			chats = append(chats, chat)
+		}
+		chat.unseen = append(chat.unseen, row)
 	}
-	writeOutput(out, cutoff, msgs)
+	// The unseen query is chronological, so each chat starts at its earliest
+	// surviving message, including late hydration from before the cutoff.
+	for _, chat := range chats {
+		first := chat.unseen[0]
+		chat.recent, err = fetchRecentContext(ctx, db, projection, first, exclusions[first.ChatJID])
+		if err != nil {
+			return err
+		}
+	}
+	writeOutput(out, cutoff, count, chats)
 	if opts.NoAdvance {
 		return nil
 	}
@@ -248,7 +279,7 @@ func runWithDB(ctx context.Context, db *sql.DB, opts Options) error {
 			return err
 		}
 	}
-	return markSurfaced(ctx, db, msgs, now)
+	return markSurfaced(ctx, db, surfaceIDs, now)
 }
 
 func groupTenants(group map[string]json.RawMessage) ([]string, error) {
@@ -330,7 +361,7 @@ func priorCursor(statePath string) (int64, error) {
 	return prior, nil
 }
 
-func fetchRows(ctx context.Context, db *sql.DB, allowedJIDs []string, cutoff int64) ([]messageRow, error) {
+func fetchUnseen(ctx context.Context, db *sql.DB, projection string, allowedJIDs []string, cutoff int64) iter.Seq2[messageRow, error] {
 	tenantClause := " and 0 = 1"
 	args := make([]any, 0, len(allowedJIDs)+1)
 	if len(allowedJIDs) > 0 {
@@ -341,39 +372,84 @@ func fetchRows(ctx context.Context, db *sql.DB, allowedJIDs []string, cutoff int
 		}
 	}
 	args = append(args, cutoff)
-	query := `select id, chat_jid, chat_label, sender_jid, sender_name, ts, message_type,
-                  media_type, media_title, media_path, media_local_path,
-                  media_size, media_extracted_text, media_extracted_by,
-                  media_hydrated_at, media_hydration_status, media_surfaced_at,
-                  coalesce(text,'') as text
-             from whatsapp_messages
-            where from_me = 0
-              ` + tenantClause + `
+	return fetchRows(ctx, db, projection, `where from_me = 0
+              `+tenantClause+`
               and (
                 ts >= ?
                 or (media_hydrated_at is not null and media_surfaced_at is null)
               )
-            order by chat_label, ts`
-	sqlRows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer sqlRows.Close()
-	var out []messageRow
-	for sqlRows.Next() {
-		var row messageRow
-		if err := sqlRows.Scan(
-			&row.ID, &row.ChatJID, &row.ChatLabel, &row.SenderJID, &row.SenderName, &row.TS, &row.MessageType,
-			&row.MediaType, &row.MediaTitle, &row.MediaPath, &row.MediaLocalPath,
-			&row.MediaSize, &row.MediaExtractedText, &row.MediaExtractedBy,
-			&row.MediaHydratedAt, &row.MediaHydrationStatus, &row.MediaSurfacedAt,
-			&row.Text,
-		); err != nil {
+			order by ts, id`, args...)
+}
+
+func fetchRecentContext(ctx context.Context, db *sql.DB, projection string, first messageRow, excludedSenders map[string]bool) ([]messageRow, error) {
+	var recent []messageRow
+	for row, err := range fetchRows(ctx, db, projection, `where chat_jid = ?
+		and ts < ? and ts >= ? and deleted_or_missing = 0
+		order by ts desc, id desc`, first.ChatJID, first.TS, first.TS-recentContextSeconds) {
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, row)
+		if !includeMessage(row, excludedSenders) || (strings.TrimSpace(row.Text) == "" && !hasMedia(row)) {
+			continue
+		}
+		row.Display = displayFor(row)
+		recent = append(recent, row)
+		if len(recent) == recentContextLimit {
+			break
+		}
 	}
-	return out, sqlRows.Err()
+	slices.Reverse(recent)
+	return recent, nil
+}
+
+func messageProjection(ctx context.Context, db *sql.DB) (string, error) {
+	var hasProviderContext bool
+	err := db.QueryRowContext(ctx, `select exists (
+		select 1 from pragma_table_info('whatsapp_messages') where name = 'provider_context'
+	)`).Scan(&hasProviderContext)
+	const columns = `select id, chat_jid, chat_label, sender_jid, sender_name, ts, message_type,
+		media_type, media_title, media_path, media_local_path,
+		media_size, media_extracted_text, media_extracted_by,
+		media_hydrated_at, media_hydration_status, media_surfaced_at, coalesce(text,'')`
+	if hasProviderContext {
+		return columns + ", provider_context", err
+	}
+	return columns + ", null", err
+}
+
+func fetchRows(ctx context.Context, db *sql.DB, projection, clause string, args ...any) iter.Seq2[messageRow, error] {
+	return func(yield func(messageRow, error) bool) {
+		sqlRows, err := db.QueryContext(ctx, projection+" from whatsapp_messages "+clause, args...)
+		if err != nil {
+			yield(messageRow{}, err)
+			return
+		}
+		defer sqlRows.Close()
+		for sqlRows.Next() {
+			var row messageRow
+			if err := sqlRows.Scan(
+				&row.ID, &row.ChatJID, &row.ChatLabel, &row.SenderJID, &row.SenderName, &row.TS, &row.MessageType,
+				&row.MediaType, &row.MediaTitle, &row.MediaPath, &row.MediaLocalPath,
+				&row.MediaSize, &row.MediaExtractedText, &row.MediaExtractedBy,
+				&row.MediaHydratedAt, &row.MediaHydrationStatus, &row.MediaSurfacedAt,
+				&row.Text, &row.ProviderContext,
+			); err != nil {
+				yield(messageRow{}, err)
+				return
+			}
+			if !yield(row, nil) {
+				return
+			}
+		}
+		if err := sqlRows.Err(); err != nil {
+			yield(messageRow{}, err)
+		}
+	}
+}
+
+func hasMedia(row messageRow) bool {
+	return mediaTypes[strings.ToLower(nullString(row.MessageType))] ||
+		nullString(row.MediaType) != "" || nullString(row.MediaPath) != "" || nullString(row.MediaLocalPath) != ""
 }
 
 func displayFor(row messageRow) string {
@@ -391,8 +467,7 @@ func displayFor(row messageRow) string {
 		}
 		display = "[" + mtype + "]"
 	}
-	hydratedAt := nullInt(row.MediaHydratedAt)
-	if hydratedAt == 0 || row.MediaSurfacedAt.Valid {
+	if !row.NeedsSurfaceMark {
 		return display
 	}
 	extracted := strings.TrimSpace(nullString(row.MediaExtractedText))
@@ -454,36 +529,65 @@ func humanSize(n int64) string {
 	}
 }
 
-func writeOutput(out io.Writer, cutoff int64, msgs []messageRow) {
-	byGroup := make(map[string][]messageRow)
-	var groupOrder []string
-	for _, msg := range msgs {
-		if _, ok := byGroup[msg.ChatLabel]; !ok {
-			groupOrder = append(groupOrder, msg.ChatLabel)
-		}
-		byGroup[msg.ChatLabel] = append(byGroup[msg.ChatLabel], msg)
+type chatMessages struct {
+	unseen []messageRow
+	recent []messageRow
+}
+
+func writeOutput(out io.Writer, cutoff int64, count int, chats []*chatMessages) {
+	if count == 0 {
+		return
 	}
+	sort.Slice(chats, func(i, j int) bool {
+		a, b := chats[i].unseen[0], chats[j].unseen[0]
+		if a.ChatLabel == b.ChatLabel {
+			return a.ChatJID < b.ChatJID
+		}
+		return a.ChatLabel < b.ChatLabel
+	})
 	fmt.Fprintf(out, "# Unseen parent-group messages since %s\n", time.Unix(cutoff, 0).UTC().Format("2006-01-02 15:04 UTC"))
-	fmt.Fprintf(out, "# %d messages across %d group(s)\n", len(msgs), len(groupOrder))
+	fmt.Fprintf(out, "# %d messages across %d group(s)\n", count, len(chats))
 	fmt.Fprintln(out)
-	if len(msgs) == 0 {
-		fmt.Fprintln(out, "(no new messages)")
-	}
-	for _, label := range groupOrder {
-		gmsgs := byGroup[label]
-		fmt.Fprintf(out, "## %s — jid: `%s`  (%d messages)\n", label, gmsgs[0].ChatJID, len(gmsgs))
-		fmt.Fprintln(out)
-		for _, msg := range gmsgs {
-			display := strings.ReplaceAll(msg.Display, "\n", " / ")
-			display = strings.ReplaceAll(display, "\r", " ")
-			sender := nullString(msg.SenderName)
-			if sender == "" {
-				sender = "?"
-			}
-			fmt.Fprintf(out, "- [%s] [%s] %s\n", time.Unix(msg.TS, 0).UTC().Format("Mon 02 Jan 2006 15:04"), sender, display)
+	for _, chat := range chats {
+		first := chat.unseen[0]
+		fmt.Fprintf(out, "## %s — jid: `%s`  (%d messages)\n\n", first.ChatLabel, first.ChatJID, len(chat.unseen))
+		if len(chat.recent) != 0 {
+			fmt.Fprintln(out, "### Recent context (already seen, for thread continuity only)")
+			writeMessages(out, chat.recent)
+			fmt.Fprintln(out)
 		}
+		fmt.Fprintln(out, "### New messages")
+		writeMessages(out, chat.unseen)
 		fmt.Fprintln(out)
 	}
+}
+
+func writeMessages(out io.Writer, messages []messageRow) {
+	for _, msg := range messages {
+		display := strings.ReplaceAll(msg.Display, "\n", " / ")
+		display = strings.ReplaceAll(display, "\r", " ")
+		sender := nullString(msg.SenderName)
+		if sender == "" {
+			sender = "?"
+		}
+		fmt.Fprintf(out, "- [%s] [%s] %s%s\n", time.Unix(msg.TS, 0).UTC().Format("Mon 02 Jan 2006 15:04"),
+			sender, display, replySnippet(msg.ProviderContext))
+	}
+}
+
+func replySnippet(raw sql.NullString) string {
+	var provider writer.ProviderContext
+	if !raw.Valid || json.Unmarshal([]byte(raw.String), &provider) != nil {
+		return ""
+	}
+	quote := strings.Join(strings.Fields(provider.QuotedText), " ")
+	if quote == "" {
+		return ""
+	}
+	if runes := []rune(quote); len(runes) > quotedSnippetChars {
+		quote = string(runes[:quotedSnippetChars-1]) + "…"
+	}
+	return " (replying to: " + strconv.Quote(quote) + ")"
 }
 
 func latestOKIngestFinishedAt(ctx context.Context, db *sql.DB) (int64, bool, error) {
@@ -500,13 +604,7 @@ func latestOKIngestFinishedAt(ctx context.Context, db *sql.DB) (int64, bool, err
 	return ts.Int64, true, nil
 }
 
-func markSurfaced(ctx context.Context, db *sql.DB, msgs []messageRow, now int64) error {
-	ids := make([]string, 0)
-	for _, msg := range msgs {
-		if msg.NeedsSurfaceMark {
-			ids = append(ids, msg.ID)
-		}
-	}
+func markSurfaced(ctx context.Context, db *sql.DB, ids []string, now int64) error {
 	if len(ids) == 0 {
 		return nil
 	}

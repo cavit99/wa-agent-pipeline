@@ -67,6 +67,35 @@ func TestNormalizePollCreationAndVote(t *testing.T) {
 	}
 }
 
+func TestNormalizePreservesProviderNoiseThroughMediaQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		message     *waE2E.Message
+		messageType string
+		noiseOnly   bool
+	}{
+		{"voice note", &waE2E.Message{AudioMessage: &waE2E.AudioMessage{PTT: proto.Bool(true)}}, "audio", true},
+		{"ordinary audio", &waE2E.Message{AudioMessage: &waE2E.AudioMessage{}}, "audio", false},
+		{"history reaction", &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{}}, "unknown", true},
+		{"encrypted reaction", &waE2E.Message{EncReactionMessage: &waE2E.EncReactionMessage{}}, "unknown", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev, _ := normalizeMessage(&events.Message{Message: tc.message})
+			if ev.NoiseOnly != tc.noiseOnly || ev.MessageType != tc.messageType {
+				t.Fatalf("unexpected signal or stored type: %+v", ev)
+			}
+			body, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var queued writer.Event
+			if err := json.Unmarshal(body, &queued); err != nil || queued.NoiseOnly != tc.noiseOnly {
+				t.Fatalf("durable signal = %t, %v", queued.NoiseOnly, err)
+			}
+		})
+	}
+}
+
 func (s *historySyncStore) Write(_ context.Context, ev writer.Event) (writer.Result, error) {
 	s.events = append(s.events, ev)
 	return writer.Result{ID: ev.MsgID, Inserted: true}, nil

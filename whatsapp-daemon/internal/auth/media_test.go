@@ -125,6 +125,64 @@ func TestCanceledHydrationRemainsRecoverable(t *testing.T) {
 	}
 }
 
+func TestMediaCommitSignalDistinguishesHydrationFromRetry(t *testing.T) {
+	ctx := context.Background()
+	cfg := authManagerFor(t, `{"enabled":true,"groups":[{"jid":"120@g.us","label":"test","tenants":["family"],"copy_media":true}]}`)
+	ev, media := normalizeMessage(testLiveMessage("image", true))
+	request, err := downloadRequest(media)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		downloadErr error
+		fromMe      bool
+		noiseOnly   bool
+	}{
+		{name: "hydrated"},
+		{name: "deferred", downloadErr: errors.New("download interrupted"), noiseOnly: true},
+		{name: "own media", fromMe: true, noiseOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var signals []listener.ChangeSignal
+			var legacy []string
+			handler := &listener.Handler{
+				OnChange:    func(signal listener.ChangeSignal) { signals = append(signals, signal) },
+				OnCommitted: func(jid string) { legacy = append(legacy, jid) },
+			}
+			client := mediaDownloadFunc(func(context.Context, whatsmeow.DownloadableMessage) ([]byte, error) {
+				return []byte("media"), tc.downloadErr
+			})
+			event := ev
+			event.FromMe = tc.fromMe
+			job := writer.MediaWork{Event: event, Request: request}
+			if err := hydrateMedia(ctx, client, Options{Config: cfg, Handler: handler}, mediaSignalStore{}, job); err != nil {
+				t.Fatal(err)
+			}
+			want := listener.ChangeSignal{ChatJID: event.ChatJID, NoiseOnly: tc.noiseOnly}
+			if len(signals) != 1 || signals[0] != want || len(legacy) != 1 || legacy[0] != event.ChatJID {
+				t.Fatalf("want %+v and legacy wake, got %+v and %v", want, signals, legacy)
+			}
+		})
+	}
+}
+
+type mediaDownloadFunc func(context.Context, whatsmeow.DownloadableMessage) ([]byte, error)
+
+func (f mediaDownloadFunc) Download(ctx context.Context, media whatsmeow.DownloadableMessage) ([]byte, error) {
+	return f(ctx, media)
+}
+
+type mediaSignalStore struct{}
+
+func (mediaSignalStore) PendingMedia(context.Context) ([]writer.MediaWork, error) { return nil, nil }
+func (mediaSignalStore) CompleteMedia(context.Context, writer.MediaWork, []byte) (bool, error) {
+	return true, nil
+}
+func (mediaSignalStore) DeferMedia(context.Context, writer.MediaWork, string, bool) (bool, error) {
+	return true, nil
+}
+
 type failedLiveStore struct{}
 
 func (failedLiveStore) Write(context.Context, writer.Event) (writer.Result, error) {

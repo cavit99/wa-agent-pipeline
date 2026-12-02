@@ -13,12 +13,18 @@ type Store interface {
 	Write(context.Context, writer.Event) (writer.Result, error)
 }
 
+type ChangeSignal struct {
+	ChatJID   string
+	NoiseOnly bool
+}
+
 type Handler struct {
 	Config      *config.Manager
 	Store       Store
 	Log         *health.Logger
 	Status      *health.Status
 	OnCommitted func(string)
+	OnChange    func(ChangeSignal)
 	WithCapture func(func() error) error
 }
 
@@ -62,14 +68,26 @@ func (h *Handler) HandleResult(ctx context.Context, ev writer.Event) (bool, writ
 	if h.Status != nil {
 		h.Status.MessageAt(time.Now())
 	}
-	if h.OnCommitted != nil && (res.Inserted || res.Updated) {
-		h.OnCommitted(ev.ChatJID)
+	if res.Inserted || res.Updated {
+		h.NotifyCommitted(ev, false)
 	}
 	if h.Log != nil {
 		h.Log.Printf("message_ingested chat_jid=%s msg_id=%s db_id=%s inserted=%t updated=%t media=%t",
 			ev.ChatJID, ev.MsgID, res.ID, res.Inserted, res.Updated, res.MediaPath != "")
 	}
 	return true, res, nil
+}
+
+func (h *Handler) NotifyCommitted(ev writer.Event, noiseOnly bool) {
+	if h.OnChange != nil {
+		h.OnChange(ChangeSignal{
+			ChatJID:   ev.ChatJID,
+			NoiseOnly: noiseOnly || ev.NoiseOnly || ev.FromMe || writer.IsNoiseMessageType(ev.MessageType),
+		})
+	}
+	if h.OnCommitted != nil {
+		h.OnCommitted(ev.ChatJID)
+	}
 }
 
 func (h *Handler) ApplyPolicy(ev writer.Event) (writer.Event, config.Group, bool) {

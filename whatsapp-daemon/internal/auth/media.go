@@ -4,13 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
+
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+
 	"openclaw/whatsapp-daemon/internal/config"
 	"openclaw/whatsapp-daemon/internal/writer"
-	"time"
 )
 
 type durableMediaStore interface {
@@ -49,6 +51,7 @@ func runMedia(ctx context.Context, client mediaDownloader, opts Options, store d
 
 func hydrateMedia(ctx context.Context, client mediaDownloader, opts Options, store durableMediaStore, job writer.MediaWork) error {
 	changed := false
+	hydrated := false
 	var err error
 	group, allowed := opts.Config.Group(job.Event.ChatJID)
 	if !allowed || !group.CopyMedia || !group.AdmitsTimestamp(job.Event.Timestamp) {
@@ -86,6 +89,7 @@ func hydrateMedia(ctx context.Context, client mediaDownloader, opts Options, sto
 				}
 			} else {
 				changed, err = store.CompleteMedia(ctx, job, body)
+				hydrated = err == nil && changed
 				var fileErr *writer.MediaFileError
 				if errors.As(err, &fileErr) {
 					changed, err = store.DeferMedia(ctx, job, "failed: local media storage", false)
@@ -94,8 +98,8 @@ func hydrateMedia(ctx context.Context, client mediaDownloader, opts Options, sto
 			return err
 		})
 	}
-	if err == nil && changed && opts.Handler.OnCommitted != nil {
-		opts.Handler.OnCommitted(job.Event.ChatJID)
+	if err == nil && changed {
+		opts.Handler.NotifyCommitted(job.Event, !hydrated)
 	}
 	return err
 }

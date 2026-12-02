@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	OpBackfill = "backfill"
-	OpWatch    = "watch_ingest"
+	OpBackfill    = "backfill"
+	OpWatch       = "watch_ingest"
+	OpWatchTenant = "watch_tenant"
 
 	EventRequestSent         = "request_sent"
 	EventHistorySyncReceived = "history_sync_received"
@@ -215,6 +216,10 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 	req = normalizeRequest(req)
+	if req.Op == OpWatchTenant {
+		s.watchTenantChanges(ctx, conn, req, enc)
+		return
+	}
 	if req.Op != OpBackfill && req.Op != OpWatch {
 		_ = enc.Encode(doneEvent(VerdictError, fmt.Sprintf("unsupported op %q", req.Op)))
 		return
